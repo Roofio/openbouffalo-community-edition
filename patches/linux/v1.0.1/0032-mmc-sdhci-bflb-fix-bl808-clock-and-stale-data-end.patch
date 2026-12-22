@@ -1,0 +1,115 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] mmc: sdhci-bflb: program BL808 SDH clock and drop stale data-end IRQs
+
+The OpenBouffalo v1.0.1 sdhci-bflb driver never programs GLB SDH_CFG0,
+and Linux 6.2 dumps the controller when BL808 reports Transfer Complete
+with no data request in flight.  Program the 96 MHz SDH source clock,
+consume stale DATA_END/DMA_END interrupts outside busy commands, and
+describe the Ox64 SD slot completely in the device tree.
+
+--- a/drivers/mmc/host/sdhci-bflb.c
++++ b/drivers/mmc/host/sdhci-bflb.c
+@@ -2,13 +2,72 @@
+ 
+ #include <linux/clk.h>
+ #include <linux/err.h>
++#include <linux/bits.h>
+ #include <linux/io.h>
+ #include <linux/mmc/host.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ 
+ #include "sdhci-pltfm.h"
+ 
++/*
++ * BL808 global (GLB) registers.  The SDH module clock is configured in
++ * GLB_SDH_CFG0; OpenBouffalo's kernel has no clock driver for it, so the
++ * driver programs it directly.
++ */
++#define BFLB_GLB_BASE			0x20000000
++#define BFLB_GLB_SDH_CFG0		0x430
++#define BFLB_SDH_CLK_DIV_MASK		GENMASK(11, 9)
++#define BFLB_SDH_CLK_SEL		BIT(12)	/* 0: WiFiPLL/5 (96 MHz), 1: CPUPLL (100 MHz) */
++#define BFLB_SDH_CLK_EN			BIT(13)
++
++/*
++ * Select WiFiPLL/5 (96 MHz) with divider 1 and enable the SDH clock, so the
++ * SD bus clock matches the 96 MHz "sdh" fixed clock in the device tree.
++ */
++static void sdhci_bflb_init_sdh_clock(struct device *dev)
++{
++	void __iomem *cfg0;
++	u32 val, new;
++
++	cfg0 = ioremap(BFLB_GLB_BASE + BFLB_GLB_SDH_CFG0, sizeof(u32));
++	if (!cfg0) {
++		dev_warn(dev, "cannot map GLB_SDH_CFG0, leaving SDH clock as is\n");
++		return;
++	}
++
++	val = readl(cfg0);
++	new = val & ~(BFLB_SDH_CLK_DIV_MASK | BFLB_SDH_CLK_SEL);
++	new |= BFLB_SDH_CLK_EN;
++	if (new != val)
++		writel(new, cfg0);
++	dev_dbg(dev, "GLB_SDH_CFG0: 0x%08x -> 0x%08x\n", val, new);
++	iounmap(cfg0);
++}
++
++/*
++ * BL808 reports a late Transfer Complete (DATA_END) / DMA interrupt after a
++ * data transfer has already finished.  When it arrives while no data request
++ * is in flight (typically during CMD13 status polling), Linux logs
++ * "Got data interrupt 0x00000002 even though no data operation was in
++ * progress." and dumps the controller registers.  Drop those stale bits
++ * unless a busy-response command is waiting for the busy signal to end.
++ */
++static u32 sdhci_bflb_irq(struct sdhci_host *host, u32 intmask)
++{
++	const u32 stale = SDHCI_INT_DATA_END | SDHCI_INT_DMA_END;
++	struct mmc_command *data_cmd = host->data_cmd;
++
++	if (!(intmask & stale) || host->data || host->pending_reset)
++		return intmask;
++
++	if (data_cmd && (data_cmd->flags & MMC_RSP_BUSY))
++		return intmask;
++
++	sdhci_writel(host, intmask & stale, SDHCI_INT_STATUS);
++	return intmask & ~stale;
++}
++
+ static u16 sdhci_bflb_readw(struct sdhci_host *host, int reg)
+ {
+ 	u16 ret;
+@@ -48,6 +108,7 @@
+ 	.set_bus_width = sdhci_set_bus_width,
+ 	.reset = sdhci_reset,
+ 	.set_uhs_signaling = sdhci_set_uhs_signaling,
++	.irq = sdhci_bflb_irq,
+ };
+ 
+ static const struct sdhci_pltfm_data sdhci_bflb_pdata = {
+@@ -74,6 +135,8 @@
+ 	if (!IS_ERR(pltfm_host->clk))
+ 		clk_prepare_enable(pltfm_host->clk);
+ 
++	sdhci_bflb_init_sdh_clock(&pdev->dev);
++
+ 	ret = mmc_of_parse(host->mmc);
+ 	if (ret)
+ 		goto err_sdhci_add;
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -56,6 +56,11 @@
+ };
+ 
+ &sdhci0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&sdh_pins>;
++	bus-width = <4>;
++	max-frequency = <25000000>;
++	no-1-8-v;
+ 	status = "okay";
+ };
+ 
