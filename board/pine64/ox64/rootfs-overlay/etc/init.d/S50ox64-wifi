@@ -1,0 +1,35 @@
+#!/bin/sh
+# Start saved Ox64 Wi-Fi settings at boot (see ox64-wifi help and docs/wifi.md).
+#
+# The connection runs in the background and logs to /var/log/ox64-wifi.log,
+# so boot and the serial login never wait for Wi-Fi.
+
+LOG=/var/log/ox64-wifi.log
+
+case "$1" in
+	start)
+		printf "Starting ox64-wifi (in background, log: %s): " "$LOG"
+		(
+			echo "=== ox64-wifi boot $(date 2>/dev/null) ==="
+			# wifi.conf on the SD card's boot partition, if present, replaces the saved settings.
+			ox64-wifi import-boot
+			ox64-wifi apply
+		) </dev/null >>"$LOG" 2>&1 &
+		echo "OK"
+		;;
+	stop)
+		printf "Stopping ox64-wifi: "
+		ox64-wifi off >/dev/null 2>&1
+		echo "OK"
+		;;
+	restart)
+		"$0" stop
+		"$0" start
+		;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+		;;
+esac
+
+exit 0

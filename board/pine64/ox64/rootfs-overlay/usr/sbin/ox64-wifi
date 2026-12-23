@@ -1,0 +1,422 @@
+#!/bin/sh
+# ox64-wifi - friendly Wi-Fi setup for the Pine64 Ox64 (OpenBouffalo Community Edition)
+#
+# Wraps the blctl tool from blwnet_xram:
+#   station (client) mode uses bleth0, access point mode uses bleth1.
+# Pure BusyBox /bin/sh. Saved settings live in /etc/ox64-wifi.conf (mode 600).
+
+CONF=/etc/ox64-wifi.conf
+BOOT_CONF=/boot/wifi.conf
+BOOT_DEV=/dev/mmcblk0p2
+STA_IF=bleth0
+AP_IF=bleth1
+DEFAULT_AP_SSID=ox64
+DEFAULT_AP_IP=169.254.4.1/16
+UDHCPC_PID=/var/run/ox64-wifi-udhcpc.pid
+LINK_WAIT=30     # seconds to wait for the Wi-Fi link to come up
+BOOT_WAIT=30     # seconds to wait at boot for the Wi-Fi firmware (blctl) to answer
+
+# Settings (filled from the saved config, /boot/wifi.conf, or the command line)
+MODE=sta
+SSID=
+PASSWORD=
+AP_IP=
+
+log() { echo "ox64-wifi: $*"; }
+err() { echo "ox64-wifi: $*" >&2; }
+
+usage() {
+	cat <<'EOF'
+Usage: ox64-wifi <command> [options]
+
+  setup                      Ask for a Wi-Fi name (SSID) and password, save them,
+                             and connect now.
+  connect <ssid> [password]  Connect to a Wi-Fi network and get an IP address.
+                             Add --save to also save it for the next boot.
+                             Leave out [password] for an open network.
+  ap [ssid] [password]       Start the Ox64's own access point on bleth1
+                             (default: open network "ox64" at 169.254.4.1/16).
+                             Add --save to start it automatically at boot.
+  status                     Show link status, IP addresses, and saved settings
+                             (the password is hidden).
+  import-boot                Copy /boot/wifi.conf (the SD card's boot partition)
+                             into the saved settings.
+  apply                      Use the saved settings now (sta or ap mode).
+  scan                       List nearby 2.4 GHz networks.
+  off                        Disconnect and turn Wi-Fi off.
+  help                       Show this help.
+
+Settings can also be put in wifi.conf on the SD card's boot partition before
+first boot. See docs/wifi.md.
+EOF
+}
+
+trim() {
+	# Print $1 without leading/trailing spaces or tabs.
+	printf '%s' "$1" | sed 's/^[ 	]*//; s/[ 	]*$//'
+}
+
+strip_quotes() {
+	# Remove one pair of matching surrounding quotes, if present.
+	_v=$1
+	case "$_v" in
+		\'*\') _v=${_v#\'}; _v=${_v%\'} ;;
+		\"*\") _v=${_v#\"}; _v=${_v%\"} ;;
+	esac
+	printf '%s' "$_v"
+}
+
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+parse_conf() {
+	# Safely read KEY=VALUE lines from file $1 into MODE/SSID/PASSWORD/AP_IP.
+	# No eval, so values are never executed. Handles Windows CRLF line endings,
+	# a UTF-8 BOM, comments (# or ;), spaces around "=", and quoted values.
+	_file=$1
+	MODE=sta
+	SSID=
+	PASSWORD=
+	AP_IP=
+	_first=1
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		_line=$(printf '%s' "$_line" | tr -d '\r')
+		if [ "$_first" = 1 ]; then
+			_first=0
+			_line=$(printf '%s' "$_line" | sed "1s/^$(printf '\357\273\277')//")
+		fi
+		_t=$(trim "$_line")
+		case "$_t" in
+			''|'#'*|';'*) continue ;;
+		esac
+		case "$_t" in
+			*=*) ;;
+			*) continue ;;
+		esac
+		_key=$(lower "$(trim "${_t%%=*}")")
+		_val=$(strip_quotes "$(trim "${_t#*=}")")
+		case "$_key" in
+			mode) MODE=$(lower "$_val") ;;
+			ssid) SSID=$_val ;;
+			password|pass|psk) PASSWORD=$_val ;;
+			ap_ip) AP_IP=$_val ;;
+		esac
+	done < "$_file"
+	case "$MODE" in
+		sta|station|client) MODE=sta ;;
+		ap|accesspoint|access_point) MODE=ap ;;
+		off|none|disabled) MODE=off ;;
+		'') MODE=sta ;;
+		*) err "unknown MODE '$MODE' in $_file, assuming sta"; MODE=sta ;;
+	esac
+}
+
+valid_ap_ip() {
+	# Only allow digits, dots and an optional /prefix, so nothing odd reaches ifconfig.
+	case "$1" in
+		''|*[!0-9./]*) return 1 ;;
+		*.*.*.*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+prefix_to_mask() {
+	case "$1" in
+		8) echo 255.0.0.0 ;;
+		16) echo 255.255.0.0 ;;
+		24) echo 255.255.255.0 ;;
+		*) echo 255.255.0.0 ;;
+	esac
+}
+
+save_conf() {
+	# save_conf <mode> <ssid> <password> [ap_ip]
+	umask 077
+	_tmp=$CONF.tmp.$$
+	{
+		echo "# Saved by ox64-wifi. Do not share: contains your Wi-Fi password."
+		echo "MODE=$1"
+		echo "SSID=$2"
+		echo "PASSWORD=$3"
+		[ -n "$4" ] && echo "AP_IP=$4"
+		true
+	} > "$_tmp" || { err "cannot write $CONF"; rm -f "$_tmp"; return 1; }
+	chmod 600 "$_tmp"
+	mv -f "$_tmp" "$CONF"
+	log "saved settings to $CONF"
+}
+
+wait_for_wifi() {
+	# The Wi-Fi firmware on the small M0 core may not be ready right at boot.
+	_i=0
+	while [ "$_i" -lt "$BOOT_WAIT" ]; do
+		if blctl get_link_status >/dev/null 2>&1; then
+			return 0
+		fi
+		_i=$((_i + 1))
+		sleep 1
+	done
+	return 1
+}
+
+stop_udhcpc() {
+	if [ -f "$UDHCPC_PID" ]; then
+		kill "$(cat "$UDHCPC_PID")" 2>/dev/null
+		rm -f "$UDHCPC_PID"
+	fi
+	# Also stop a udhcpc started by hand for bleth0 (docs use: udhcpc -i bleth0).
+	for _p in $(pidof udhcpc 2>/dev/null); do
+		if tr '\0' ' ' < /proc/"$_p"/cmdline 2>/dev/null | grep -q "$STA_IF"; then
+			kill "$_p" 2>/dev/null
+		fi
+	done
+}
+
+sta_connect() {
+	# sta_connect <ssid> <password>
+	_ssid=$1
+	_pass=$2
+	[ -n "$_ssid" ] || { err "no SSID given"; return 1; }
+	command -v blctl >/dev/null 2>&1 || { err "blctl not found"; return 1; }
+
+	wait_for_wifi || log "warning: Wi-Fi firmware did not answer yet, trying anyway"
+	blctl stop_ap >/dev/null 2>&1
+	stop_udhcpc
+	ifconfig "$AP_IF" 0.0.0.0 >/dev/null 2>&1
+
+	log "connecting to \"$_ssid\" on $STA_IF ..."
+	if [ -n "$_pass" ]; then
+		blctl connect_ap "$_ssid" "$_pass" || { err "blctl connect_ap failed"; return 1; }
+	else
+		blctl connect_ap "$_ssid" || { err "blctl connect_ap failed"; return 1; }
+	fi
+
+	_i=0
+	_up=0
+	while [ "$_i" -lt "$LINK_WAIT" ]; do
+		case "$(blctl get_link_status 2>/dev/null)" in
+			UP*) _up=1; break ;;
+		esac
+		_i=$((_i + 1))
+		sleep 1
+	done
+	if [ "$_up" != 1 ]; then
+		err "could not join \"$_ssid\" within $LINK_WAIT seconds."
+		err "Check the SSID and password, and that the network is 2.4 GHz and close by."
+		return 1
+	fi
+	log "link is up ($(blctl get_link_status 2>/dev/null))"
+
+	# -n: give up if no lease; -t/-T: 5 tries, 3 s apart. Keeps running to renew the lease.
+	ifconfig "$STA_IF" up >/dev/null 2>&1
+	if udhcpc -i "$STA_IF" -n -t 5 -T 3 -p "$UDHCPC_PID" >/dev/null 2>&1; then
+		_ip=$(ifconfig "$STA_IF" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p; s/.*inet \([0-9.]*\).*/\1/p' | head -n 1)
+		log "connected. $STA_IF address: ${_ip:-unknown}"
+		return 0
+	fi
+	err "joined \"$_ssid\" but did not get an IP address (DHCP failed)."
+	return 1
+}
+
+ap_start() {
+	# ap_start <ssid> <password> <ip/prefix>
+	_ssid=${1:-$DEFAULT_AP_SSID}
+	_pass=$2
+	_apip=$3
+	valid_ap_ip "$_apip" || _apip=$DEFAULT_AP_IP
+	command -v blctl >/dev/null 2>&1 || { err "blctl not found"; return 1; }
+
+	wait_for_wifi || log "warning: Wi-Fi firmware did not answer yet, trying anyway"
+	stop_udhcpc
+	blctl disconnect_ap >/dev/null 2>&1
+	ifconfig "$STA_IF" 0.0.0.0 >/dev/null 2>&1
+
+	if [ -n "$_pass" ]; then
+		if [ "${#_pass}" -lt 8 ]; then
+			err "an access point password must be at least 8 characters"
+			return 1
+		fi
+		log "starting access point \"$_ssid\" (password protected) ..."
+		blctl start_ap "$_ssid" "$_pass" || { err "blctl start_ap failed"; return 1; }
+	else
+		log "starting open access point \"$_ssid\" ..."
+		blctl start_ap "$_ssid" || { err "blctl start_ap failed"; return 1; }
+	fi
+	sleep 2
+	_ip=${_apip%%/*}
+	_prefix=${_apip#*/}
+	[ "$_prefix" = "$_apip" ] && _prefix=16
+	ifconfig "$AP_IF" "$_ip" netmask "$(prefix_to_mask "$_prefix")" up >/dev/null 2>&1 || { err "could not set $_apip on $AP_IF"; return 1; }
+	log "access point \"$_ssid\" is up. $AP_IF address: $_ip"
+	log "join \"$_ssid\" from your PC, then: ssh root@$_ip"
+}
+
+do_apply() {
+	[ -f "$CONF" ] || { log "no saved settings ($CONF)"; return 0; }
+	parse_conf "$CONF"
+	if [ "$MODE" = off ]; then
+		log "MODE=off, leaving Wi-Fi alone"
+		return 0
+	fi
+	[ -n "$SSID" ] || { log "saved settings have no SSID, leaving Wi-Fi alone"; return 0; }
+	if [ "$MODE" = ap ]; then
+		ap_start "$SSID" "$PASSWORD" "$AP_IP"
+	else
+		sta_connect "$SSID" "$PASSWORD"
+	fi
+}
+
+find_boot_conf() {
+	# Sets BOOT_SRC to wifi.conf on the boot partition, mounting it read-only
+	# to a temporary directory if /boot is not mounted. Sets MOUNTED_TMP.
+	MOUNTED_TMP=
+	if [ -f "$BOOT_CONF" ]; then
+		BOOT_SRC=$BOOT_CONF
+		return 0
+	fi
+	if grep -q " /boot " /proc/mounts 2>/dev/null; then
+		return 1   # /boot is mounted and has no wifi.conf
+	fi
+	[ -b "$BOOT_DEV" ] || return 1
+	MOUNTED_TMP=$(mktemp -d /tmp/ox64-boot.XXXXXX) || return 1
+	if mount -t vfat -o ro "$BOOT_DEV" "$MOUNTED_TMP" 2>/dev/null && [ -f "$MOUNTED_TMP/wifi.conf" ]; then
+		BOOT_SRC=$MOUNTED_TMP/wifi.conf
+		return 0
+	fi
+	umount "$MOUNTED_TMP" 2>/dev/null
+	rmdir "$MOUNTED_TMP" 2>/dev/null
+	MOUNTED_TMP=
+	return 1
+}
+
+release_boot_conf() {
+	if [ -n "$MOUNTED_TMP" ]; then
+		umount "$MOUNTED_TMP" 2>/dev/null
+		rmdir "$MOUNTED_TMP" 2>/dev/null
+		MOUNTED_TMP=
+	fi
+}
+
+do_import_boot() {
+	BOOT_SRC=
+	find_boot_conf || { log "no wifi.conf on the boot partition"; return 1; }
+	_src=$BOOT_SRC
+	parse_conf "$_src"
+	release_boot_conf
+	if [ "$MODE" != off ] && [ -z "$SSID" ]; then
+		log "wifi.conf on the boot partition has no SSID, ignoring it"
+		return 1
+	fi
+	save_conf "$MODE" "$SSID" "$PASSWORD" "$AP_IP" || return 1
+	log "imported settings from the boot partition (MODE=$MODE, SSID=$SSID)"
+}
+
+read_password() {
+	# Read a password without showing it on screen.
+	printf '%s' "$1" >&2
+	stty -echo 2>/dev/null
+	IFS= read -r REPLY_PW
+	stty echo 2>/dev/null
+	echo >&2
+}
+
+do_setup() {
+	echo "Ox64 Wi-Fi setup (2.4 GHz networks only)"
+	printf 'Wi-Fi name (SSID): '
+	IFS= read -r _ssid
+	_ssid=$(trim "$(printf '%s' "$_ssid" | tr -d '\r')")
+	[ -n "$_ssid" ] || { err "no SSID entered"; return 1; }
+	read_password 'Password (leave empty for an open network): '
+	_pass=$(printf '%s' "$REPLY_PW" | tr -d '\r')
+	save_conf sta "$_ssid" "$_pass" "" || return 1
+	sta_connect "$_ssid" "$_pass"
+}
+
+do_status() {
+	echo "== blctl link status =="
+	blctl get_link_status 2>&1
+	echo "== $STA_IF (station) =="
+	ifconfig "$STA_IF" 2>&1 | grep -E "$STA_IF|inet|UP|MTU" || echo "$STA_IF: not present"
+	echo "== $AP_IF (access point) =="
+	ifconfig "$AP_IF" 2>&1 | grep -E "$AP_IF|inet|UP|MTU" || echo "$AP_IF: not present"
+	echo "== saved settings ($CONF) =="
+	if [ -f "$CONF" ]; then
+		parse_conf "$CONF"
+		echo "MODE=$MODE"
+		echo "SSID=$SSID"
+		[ -n "$PASSWORD" ] && echo "PASSWORD=********" || echo "PASSWORD="
+		[ -n "$AP_IP" ] && echo "AP_IP=$AP_IP"
+	else
+		echo "(none saved)"
+	fi
+	if [ -f "$BOOT_CONF" ]; then
+		echo "== $BOOT_CONF is present (imported at every boot) =="
+	fi
+	if [ -f /var/log/ox64-wifi.log ]; then
+		echo "== last boot log lines (/var/log/ox64-wifi.log) =="
+		tail -n 5 /var/log/ox64-wifi.log | sed 's/\(PASSWORD=\).*/\1********/'
+	fi
+	return 0
+}
+
+do_scan() {
+	blctl wifi_scan >/dev/null 2>&1
+	sleep 5
+	blctl wifi_scan_results
+}
+
+do_off() {
+	stop_udhcpc
+	blctl disconnect_ap >/dev/null 2>&1
+	blctl stop_ap >/dev/null 2>&1
+	ifconfig "$STA_IF" 0.0.0.0 down >/dev/null 2>&1
+	ifconfig "$AP_IF" 0.0.0.0 down >/dev/null 2>&1
+	log "Wi-Fi is off"
+}
+
+want_save=0
+args_ssid=
+args_pass=
+positional=0
+collect_args() {
+	for _a in "$@"; do
+		case "$_a" in
+			--save|-s) want_save=1 ;;
+			*)
+				if [ "$positional" = 0 ]; then args_ssid=$_a
+				elif [ "$positional" = 1 ]; then args_pass=$_a; have_pass=1
+				fi
+				positional=$((positional + 1))
+				;;
+		esac
+	done
+}
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+	setup) do_setup ;;
+	connect)
+		collect_args "$@"
+		[ -n "$args_ssid" ] || { usage; exit 1; }
+		if [ "$want_save" = 1 ]; then
+			save_conf sta "$args_ssid" "$args_pass" "" || exit 1
+		fi
+		sta_connect "$args_ssid" "$args_pass"
+		;;
+	ap)
+		collect_args "$@"
+		_s=${args_ssid:-$DEFAULT_AP_SSID}
+		if [ "$want_save" = 1 ]; then
+			save_conf ap "$_s" "$args_pass" "$DEFAULT_AP_IP" || exit 1
+		fi
+		ap_start "$_s" "$args_pass" "$DEFAULT_AP_IP"
+		;;
+	status) do_status ;;
+	import-boot) do_import_boot ;;
+	apply) do_apply ;;
+	scan) do_scan ;;
+	off|stop|disconnect) do_off ;;
+	help|-h|--help) usage ;;
+	*) usage; exit 1 ;;
+esac
