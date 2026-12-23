@@ -1,0 +1,30 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] bl_xram_eth: return void from platform_driver.remove()
+
+Linux 6.11+ removed platform_driver.remove_new and changed
+platform_driver.remove() to return void. Update bl_xram_eth_deinit()
+to match so blwnet.ko builds against Linux 6.18 LTS.
+
+---
+diff --git a/bl_xram_eth.c b/bl_xram_eth.c
+index c3e40a4..904061d 100644
+--- a/bl_xram_eth.c
++++ b/bl_xram_eth.c
+@@ -687,7 +687,7 @@ err_create_wkq:
+     return retval;
+ }
+ 
+-static int bl_xram_eth_deinit(struct platform_device *pdev)
++static void bl_xram_eth_deinit(struct platform_device *pdev)
+ {
+     struct bl_eth_device *dev;
+ 
+@@ -717,8 +717,6 @@ static int bl_xram_eth_deinit(struct platform_device *pdev)
+     mutex_unlock(&gl_dev.mutex);
+ 
+     pr_info("BL eth disconnected\n");
+-
+-    return 0;
+ }
+ 
+ #ifdef CONFIG_OF
