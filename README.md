@@ -4,6 +4,18 @@
 
 ---
 
+## Documentation
+
+| Guide | What it covers |
+|---|---|
+| [Getting Started](docs/getting-started.md) | Hardware checklist, USB-to-UART adapters, and wiring for flashing and the Linux console |
+| [Flashing](docs/flashing.md) | Flashing the SPI NOR flash with DevCube 1.8.3, writing the microSD card, and a first boot checklist |
+| [Wi-Fi](docs/wifi.md) | Connecting to 2.4 GHz Wi-Fi with `blctl` |
+| [I2C and SPI](docs/i2c-and-spi.md) | Using I2C2 (`/dev/i2c-2`) and SPI1 (`/dev/spidev1.0`), with tested examples |
+| [Known Issues](docs/known-issues.md) | What does not work yet in v1.1.0, and the roadmap |
+
+---
+
 ## Hardware & Requirements (Pine64 Ox64)
 
 Before flashing, note a few hardware quirks that trip up most first-time setups:
@@ -72,12 +84,12 @@ You **must** use **Bouffalo Lab DevCube 1.8.3** (versions 1.8.4 and newer fail o
 
 ### 2. Download an Image
 
-Grab the release archive for your board (`bl808-linux-pine64_ox64_full_defconfig.tar.gz` for the full image, or `bl808-linux-pine64_ox64_defconfig.tar.gz` for minimal). Inside `firmware/` you will find:
+Download the files from the [v1.1.0 release](https://github.com/Roofio/openbouffalo-community-edition/releases/tag/v1.1.0):
 
 - `m0_lowload_bl808_m0.bin` — M0 core firmware (forwards peripheral interrupts to D0)
 - `d0_lowload_bl808_d0.bin` — D0 stage bootloader
 - `bl808-firmware.bin` — OpenSBI + U-Boot + U-Boot DTB
-- `sdcard-pine64_ox64_*.img.xz` — Compressed microSD card image (1 GB swap partition + rootfs that auto-resizes on first boot)
+- `sdcard-ox64-128m.img.xz` — Compressed microSD card image (1 GB swap partition + rootfs that auto-resizes on first boot)
 
 ### 3. Flash SPI NOR Flash (M0, D0, and U-Boot)
 
@@ -95,7 +107,7 @@ Grab the release archive for your board (`bl808-linux-pine64_ox64_full_defconfig
 
 ### 4. Flash the microSD Card & Boot
 
-1. Flash `sdcard-pine64_ox64_*.img.xz` to a microSD card using [balenaEtcher](https://etcher.balena.io/), Rufus, or `xzcat sdcard-*.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`.
+1. Flash `sdcard-ox64-128m.img.xz` to a microSD card using [balenaEtcher](https://etcher.balena.io/), Rufus, or `xzcat sdcard-ox64-128m.img.xz | sudo dd of=/dev/sdX bs=4M status=progress conv=fsync`.
 2. Insert the microSD card into the Ox64.
 3. Move your UART wires to the **Linux Console** pins (Pins 31, 32, 33).
 4. Open a serial terminal at **`2000000` baud, 8N1, Flow control: None** (e.g., PuTTY set to **Serial**, `picocom -b 2000000 /dev/ttyACM0`, or `screen`).
@@ -105,7 +117,7 @@ Grab the release archive for your board (`bl808-linux-pine64_ox64_full_defconfig
 
 ## Wi-Fi Setup & Antenna Note
 
-The full image includes Wi-Fi support (`blctl`). Wi-Fi is **2.4 GHz only**. From the Linux console:
+Both images (`pine64_ox64_full_defconfig` and `pine64_ox64_defconfig`) include Wi-Fi support (`blctl`). Wi-Fi is **2.4 GHz only**. See the [Wi-Fi guide](docs/wifi.md) for details. From the Linux console:
 
 ```sh
 blctl connect_ap "<SSID>" "<password>"
@@ -161,4 +173,4 @@ Buildroot generates an SDK tarball containing the cross-compiler and sysroot for
 
 ## Issues & Contributions
 
-Please open an issue or pull request on [Roofio/openbouffalo-community-edition](https://github.com/Roofio/openbouffalo-community-edition) for bug reports, board test results, or patches.
+Please open an issue or pull request on [Roofio/openbouffalo-community-edition](https://github.com/Roofio/openbouffalo-community-edition) for bug reports, board test results, or patches. Questions and troubleshooting help are welcome in [Discussions](https://github.com/Roofio/openbouffalo-community-edition/discussions). See [Known Issues](docs/known-issues.md) for the current status.
