@@ -1,0 +1,47 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] riscv: dts: bouffalolab: ox64: enable I2C2 on GPIO6 and GPIO7
+
+Upstream openbouffalo/buildroot_bouffalo PR #94 adds the BL808 I2C2/I2C3
+controllers and enables I2C2 only on the Sipeed M1s Dock. Enable I2C2 on
+the Pine64 Ox64 as well, using the same pin mux: GPIO6 (SCL) and GPIO7
+(SDA).
+
+On the Ox64 40-pin header, GPIO6 is Pin 27 (SCL) and GPIO7 is Pin 26 (SDA).
+
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -14,6 +14,7 @@
+ 	aliases {
+ 		serial0 = &uart0;
+ 		serial1 = &uart1;
++		i2c2 = &i2c2;
+ 	};
+ 
+ 	chosen {
+@@ -52,6 +53,26 @@
+ 
+ &pinctrl {
+ 	status = "okay";
++
++	i2c2_pins: i2c2-pins {
++		pins = "GPIO6", "GPIO7";	/* SCL, SDA */
++		function = "i2c2";
++		bias-pull-up;
++		input-enable;
++		input-schmitt-enable;
++	};
++};
++
++&i2c_clk {
++	status = "okay";
++};
++
++/* Ox64 40-pin header: GPIO6 = Pin 27 (SCL), GPIO7 = Pin 26 (SDA) */
++&i2c2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c2_pins>;
++	clock-frequency = <100000>;
++	status = "okay";
+ };
+ 
+ &seceng {
