@@ -20,15 +20,19 @@ Two things are needed for a soft reboot:
    reset or the reset pin. So after such a reset M0 restarted in the Wi-Fi
    firmware instead of the BootROM and never reloaded the LowLoad, which
    left D0 silent. Halt M0, set its reset address back to the BootROM
-   (0x90000000) and clear the flash image offsets, then do the BL808
+   (0x90000000), clear the flash image offsets, and release M0 from reset
+   again. M0 must be released before the reset: a build that left M0 held in
+   reset hung at "Restarting system", so the M0 reset state survives the
+   software power-on reset as well. Then do the BL808
    software power-on reset the way the Bouffalo SDK GLB_SW_POR_Reset()
    does (clocks to RC32M, then clear/set/clear GLB swrst_cfg2 bit 0). The
    TIMER0 watchdog is kept as a fallback.
 
 The reset registers are mapped once in probe().
 
-Tested on an Ox64: reboot returns through LowLoad, OpenSBI and U-Boot,
-the SD card initialises without -110, and Linux and Wi-Fi come back.
+Tested on an Ox64 with M0 released before the reset: reboot returns
+through LowLoad, OpenSBI and U-Boot, the SD card initialises without
+-110, and Linux and Wi-Fi come back.
 
 --- a/drivers/mmc/host/sdhci-bflb.c
 +++ b/drivers/mmc/host/sdhci-bflb.c
@@ -47,7 +51,7 @@ the SD card initialises without -110, and Linux and Wi-Fi come back.
  
  #include "sdhci-pltfm.h"
  
-@@ -68,6 +72,348 @@
+@@ -68,6 +72,360 @@
  	return intmask & ~stale;
  }
  
@@ -327,7 +331,8 @@ the SD card initialises without -110, and Linux and Wi-Fi come back.
 + * software reset M0 restarts in the Wi-Fi firmware instead of the BootROM,
 + * never reloads the M0/D0 LowLoad from SPI flash, and D0 stays silent.
 + * Put the BootROM address back before the software power-on reset, and
-+ * leave M0 halted so it restarts from the BootROM when that reset runs.
++ * release M0 from reset again afterwards: the M0 reset state survives the
++ * software power-on reset too, so leaving M0 halted leaves the chip stuck.
 + */
 +static void sdhci_bflb_point_m0_to_bootrom(void)
 +{
@@ -348,6 +353,16 @@ the SD card initialises without -110, and Linux and Wi-Fi come back.
 +
 +	writel(BFLB_M0_BOOTROM_ADDR, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG14);
 +
++	/*
++	 * Release M0 again.  Build #5, which released M0 here, rebooted on
++	 * hardware; build #6 left M0 held in reset and hung at "Restarting
++	 * system", so the M0 reset state survives the software power-on reset.
++	 */
++	val = readl(sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	writel(val | BFLB_PDS_MCU1_CLK_EN, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	udelay(1);
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val & ~BFLB_SWRST_CPU_RESET, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
 +}
 +
 +static int sdhci_bflb_restart(struct notifier_block *nb, unsigned long action,
@@ -368,6 +383,7 @@ the SD card initialises without -110, and Linux and Wi-Fi come back.
 +	udelay(10);
 +
 +	sdhci_bflb_point_m0_to_bootrom();
++	mdelay(10);
 +
 +	sdhci_bflb_clocks_to_rc32m();
 +
@@ -396,7 +412,7 @@ the SD card initialises without -110, and Linux and Wi-Fi come back.
  static u16 sdhci_bflb_readw(struct sdhci_host *host, int reg)
  {
  	u16 ret;
-@@ -144,6 +490,19 @@
+@@ -144,6 +502,19 @@
  	if (ret)
  		goto err_sdhci_add;
  
