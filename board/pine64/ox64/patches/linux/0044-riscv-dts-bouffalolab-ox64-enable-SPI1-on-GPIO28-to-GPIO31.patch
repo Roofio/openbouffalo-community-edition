@@ -1,0 +1,97 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] riscv: dts: bouffalolab: ox64: enable SPI1 on GPIO28 to GPIO31
+
+Upstream openbouffalo/buildroot_bouffalo PR #95 adds the BL808 MM-domain
+SPI controller (SPI1) and enables it only on the Sipeed M1s Dock. Enable
+SPI1 on the Pine64 Ox64 as well, on the same four GPIOs the M1s Dock uses:
+GPIO31 (SCLK), GPIO29 (MOSI), GPIO30 (MISO) and GPIO28 (CS, a GPIO chip
+select).
+
+BL808 SPI1 pin mux (BL808 datasheet pin description, function 18 MM_SPI,
+and the M1s Dock device tree): a pin's SPI1 signal is fixed by its GPIO
+number modulo 4: GPIO % 4 == 0 is SS/CS, GPIO % 4 == 1 is MOSI,
+GPIO % 4 == 2 is MISO and GPIO % 4 == 3 is SCLK. The controller's own
+chip select is not used; the driver requires a GPIO chip select.
+
+Ox64 40-pin header:
+  SCLK  GPIO31  Pin 24
+  MOSI  GPIO29  Pin 21
+  MISO  GPIO30  Pin 25
+  CS    GPIO28  Pin 22
+
+These pins are not used by the flashing UART (GPIO14/15, Pins 1/2), the
+Linux console (GPIO17/16, Pins 31/32) or I2C2 (GPIO6/7, Pins 27/26).
+
+A spidev child node makes /dev/spidev1.0 available to user space.
+
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -6,6 +6,7 @@
+ /dts-v1/;
+ 
+ #include "bl808.dtsi"
++#include <dt-bindings/gpio/gpio.h>
+ 
+ / {
+ 	model = "Pine64 Ox64";
+@@ -15,6 +16,7 @@
+ 		serial0 = &uart0;
+ 		serial1 = &uart1;
+ 		i2c2 = &i2c2;
++		spi1 = &spi1;
+ 	};
+ 
+ 	chosen {
+@@ -61,6 +63,22 @@
+ 		input-enable;
+ 		input-schmitt-enable;
+ 	};
++
++	spi1_pins: spi1-pins {
++		pins = "GPIO29", "GPIO31";	/* MOSI, SCLK */
++		function = "spi1";
++		bias-disable;
++		input-enable;
++	};
++
++	/* Reads as ones if nothing is connected */
++	spi1_miso_pin: spi1-miso-pin {
++		pins = "GPIO30";
++		function = "spi1";
++		bias-pull-up;
++		input-enable;
++		input-schmitt-enable;
++	};
+ };
+ 
+ &i2c_clk {
+@@ -75,6 +93,29 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * Ox64 40-pin header: GPIO31 = Pin 24 (SCLK), GPIO29 = Pin 21 (MOSI),
++ * GPIO30 = Pin 25 (MISO), GPIO28 = Pin 22 (CS, GPIO chip select).
++ * SPI1 signal by GPIO number: % 4 == 0 CS, == 1 MOSI, == 2 MISO, == 3 SCLK.
++ */
++&spi1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi1_pins>, <&spi1_miso_pin>;
++	cs-gpios = <&pinctrl 28 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	/*
++	 * For programs that use /dev/spidev1.0. Linux wants the real device
++	 * here, and has no entry for "any". This one is a chip that the spidev
++	 * driver accepts.
++	 */
++	spidev@0 {
++		compatible = "rohm,dh2228fv";
++		reg = <0>;
++		spi-max-frequency = <20000000>;
++	};
++};
++
+ &seceng {
+ 	status = "okay";
+ };
