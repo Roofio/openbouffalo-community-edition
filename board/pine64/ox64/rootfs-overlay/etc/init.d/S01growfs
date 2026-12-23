@@ -6,7 +6,7 @@ start() {
 			echo "Root Partition Already resized"
 			return 1
 	fi
-	echo 'Resizing Rootfs'
+	echo 'First boot: expanding root filesystem to fill SD card (this can take up to a minute)...'
 	growpart /dev/mmcblk0 3
 	status=$?
 	if [ "$status" -eq 0 ]; then
@@ -22,7 +22,7 @@ start() {
 	else
 			echo "rootfs Resize Failed"
 	fi
-	echo "Running mkswap"
+	echo "First boot: formatting 1 GB swap partition..."
 	mkswap /dev/mmcblk0p1
 	status=$?
 	if [ "$status" -eq 0 ]; then
@@ -38,7 +38,11 @@ start() {
 case "$1" in
 	start)
 		"$1";;
+	stop)
+		# Nothing to undo at shutdown; stay silent so reboot/poweroff is clean.
+		exit 0
+		;;
 	*)
-		echo "Usage: $0 {start}"
+		echo "Usage: $0 {start|stop}"
 		exit 1
 esac
