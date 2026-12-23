@@ -1,0 +1,150 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] mmc: sdhci-bflb: reset the SD card and the chip on reboot
+
+Linux has no BL808 restart handler and OpenSBI has no reset driver for the
+BL808, so "reboot" printed "Restarting system" and stopped. A reset that
+does not remove power (reset button, or a software reset) leaves the SD
+card powered, because VCC-CARD is tied to the 3.3 V rail, and U-Boot then
+fails with "Card did not respond to voltage select! : -110".
+
+Add a restart handler that returns the card to idle (1-bit, legacy timing,
+400 kHz, CMD0) after device shutdown, pulses the SDH peripheral reset, and
+triggers the BL808 software power-on reset (GLB swrst_cfg2 bit 0), the same
+full-chip reset used by the U-Boot bflb sysreset driver.
+
+--- a/drivers/mmc/host/sdhci-bflb.c
++++ b/drivers/mmc/host/sdhci-bflb.c
+@@ -3,10 +3,14 @@
+ #include <linux/clk.h>
+ #include <linux/err.h>
+ #include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/mmc/core.h>
+ #include <linux/mmc/host.h>
++#include <linux/mmc/mmc.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/reboot.h>
+ 
+ #include "sdhci-pltfm.h"
+ 
+@@ -68,6 +72,108 @@
+ 	return intmask & ~stale;
+ }
+ 
++/*
++ * Software reboot support.
++ *
++ * The SD card's VDD (VCC-CARD) is tied to the board's 3.3 V rail, so a reset
++ * that does not remove power leaves the card powered and in whatever state
++ * Linux left it in (4-bit bus, selected, possibly mid-transfer).  U-Boot then
++ * fails to initialise it ("Card did not respond to voltage select! : -110")
++ * until the board is unplugged.  Put the card back into the idle state with
++ * CMD0 before the reset, at the low identification clock and 1-bit bus width.
++ *
++ * OpenSBI on the BL808 has no reset driver ("Platform Reboot Device: ---"),
++ * and the kernel has no BL808 restart handler, so "reboot" only prints
++ * "Restarting system" and stops.  Trigger the BL808 "software power on reset"
++ * (GLB swrst_cfg2 bit 0), the same full-chip reset U-Boot's sysreset driver
++ * uses, which also resets the M0 wireless core.
++ */
++#define BFLB_GLB_SWRST_CFG2		0x548
++#define BFLB_SWRST_PWRON_RST		BIT(0)
++#define BFLB_GLB_SWRST_CFG0		0x540
++#define BFLB_SWRST_S1_EXT_SDH		BIT(22)
++
++/* Private mmc core helpers (exported, but declared in drivers/mmc/core/core.h). */
++extern int __mmc_claim_host(struct mmc_host *host, void *ctx, atomic_t *abort);
++extern void mmc_release_host(struct mmc_host *host);
++
++static struct sdhci_host *sdhci_bflb_host;
++
++static void sdhci_bflb_prepare_card_for_reset(struct sdhci_host *host)
++{
++	struct mmc_host *mmc = host->mmc;
++	struct mmc_command cmd = {};
++	struct mmc_ios ios;
++
++	__mmc_claim_host(mmc, NULL, NULL);
++
++	/* Drop back to 1-bit, legacy timing, ~400 kHz identification clock. */
++	ios = mmc->ios;
++	ios.bus_width = MMC_BUS_WIDTH_1;
++	ios.timing = MMC_TIMING_LEGACY;
++	ios.clock = 400000;
++	ios.power_mode = MMC_POWER_ON;
++	ios.chip_select = MMC_CS_HIGH;
++	mmc->ops->set_ios(mmc, &ios);
++	mmc->ios = ios;
++	mdelay(2);
++
++	/* CMD0: GO_IDLE_STATE.  Broadcast command, no response. */
++	cmd.opcode = MMC_GO_IDLE_STATE;
++	cmd.arg = 0;
++	cmd.flags = MMC_RSP_NONE | MMC_CMD_BC;
++	mmc_wait_for_cmd(mmc, &cmd, 3);
++	mdelay(2);
++
++	/* Leave DAT3/nCS released again. */
++	ios.chip_select = MMC_CS_DONTCARE;
++	mmc->ops->set_ios(mmc, &ios);
++	mmc->ios = ios;
++
++	mmc_release_host(mmc);
++}
++
++static int sdhci_bflb_restart(struct notifier_block *nb, unsigned long action,
++			      void *data)
++{
++	void __iomem *glb = ioremap(BFLB_GLB_BASE, 0x1000);
++	u32 val;
++
++	if (!glb) {
++		pr_emerg("sdhci-bflb: cannot map GLB for reset\n");
++		return NOTIFY_DONE;
++	}
++
++	/*
++	 * Runs after device_shutdown(), so the card is put back in idle only
++	 * now, after the MMC shutdown callback has deselected it.
++	 */
++	if (sdhci_bflb_host)
++		sdhci_bflb_prepare_card_for_reset(sdhci_bflb_host);
++
++	/* Pulse the SDH peripheral reset so the controller starts clean. */
++	val = readl(glb + BFLB_GLB_SWRST_CFG0);
++	writel(val | BFLB_SWRST_S1_EXT_SDH, glb + BFLB_GLB_SWRST_CFG0);
++	udelay(10);
++	writel(val & ~BFLB_SWRST_S1_EXT_SDH, glb + BFLB_GLB_SWRST_CFG0);
++	udelay(10);
++
++	/* Software power-on reset: clear, set, clear (as in the Bouffalo SDK). */
++	val = readl(glb + BFLB_GLB_SWRST_CFG2);
++	writel(val & ~BFLB_SWRST_PWRON_RST, glb + BFLB_GLB_SWRST_CFG2);
++	writel(val | BFLB_SWRST_PWRON_RST, glb + BFLB_GLB_SWRST_CFG2);
++	writel(val & ~BFLB_SWRST_PWRON_RST, glb + BFLB_GLB_SWRST_CFG2);
++
++	mdelay(1000);
++	pr_emerg("sdhci-bflb: software power-on reset did not restart the system\n");
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block sdhci_bflb_restart_nb = {
++	.notifier_call = sdhci_bflb_restart,
++	.priority = 200,
++};
++
+ static u16 sdhci_bflb_readw(struct sdhci_host *host, int reg)
+ {
+ 	u16 ret;
+@@ -144,6 +250,9 @@
+ 	if (ret)
+ 		goto err_sdhci_add;
+ 
++	sdhci_bflb_host = host;
++	register_restart_handler(&sdhci_bflb_restart_nb);
++
+ 	return 0;
+ 
+ err_sdhci_add:
