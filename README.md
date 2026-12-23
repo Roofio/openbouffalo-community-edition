@@ -10,7 +10,7 @@
 |---|---|
 | [Getting Started](docs/getting-started.md) | Hardware checklist, USB-to-UART adapters, and wiring for flashing and the Linux console |
 | [Flashing](docs/flashing.md) | Flashing the SPI NOR flash with DevCube 1.8.3, writing the microSD card, and a first boot checklist |
-| [Wi-Fi](docs/wifi.md) | Connecting to 2.4 GHz Wi-Fi with `blctl` |
+| [Wi-Fi](docs/wifi.md) | Setting up 2.4 GHz Wi-Fi with `wifi.conf` on the SD card, the `ox64-wifi` command, or `blctl` |
 | [I2C and SPI](docs/i2c-and-spi.md) | Using I2C2 (`/dev/i2c-2`) and SPI1 (`/dev/spidev1.0`), with tested examples |
 | [Known Issues](docs/known-issues.md) | What does not work yet in v1.1.0, and the roadmap |
 
@@ -117,17 +117,13 @@ Download the files from the [v1.1.0 release](https://github.com/Roofio/openbouff
 
 ## Wi-Fi Setup & Antenna Note
 
-Both images (`pine64_ox64_full_defconfig` and `pine64_ox64_defconfig`) include Wi-Fi support (`blctl`). Wi-Fi is **2.4 GHz only**. See the [Wi-Fi guide](docs/wifi.md) for details. From the Linux console:
+Both images (`pine64_ox64_full_defconfig` and `pine64_ox64_defconfig`) include Wi-Fi support (`blctl`). Wi-Fi is **2.4 GHz only**. See the [Wi-Fi guide](docs/wifi.md) for details. The easiest way is to copy `wifi.conf.example` on the SD card's boot partition to `wifi.conf` and fill in your network name and password before booting. Or, from the Linux console, run:
 
 ```sh
-blctl connect_ap "<SSID>" "<password>"
-sleep 5
-blctl get_link_status
-udhcpc -i bleth0
-ping -c 4 1.1.1.1
+ox64-wifi setup
 ```
 
-`blctl get_link_status` reports `UP` with the RSSI once connected.
+The manual `blctl` steps still work too; see the [Wi-Fi guide](docs/wifi.md).
 
 To scan for networks, run `blctl wifi_scan`, **wait a few seconds** (the scan runs in the background), then run `blctl wifi_scan_results`. Running `wifi_scan_results` immediately can show stale or empty results.
 

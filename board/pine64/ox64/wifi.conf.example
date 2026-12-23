@@ -1,0 +1,37 @@
+# Ox64 Wi-Fi settings
+#
+# HOW TO USE THIS FILE
+#   1. Make a copy of this file and name the copy:  wifi.conf
+#      (In Windows Notepad use "Save as" and set "Save as type" to "All files",
+#      so it is not saved as wifi.conf.txt.)
+#   2. Edit wifi.conf: fill in your Wi-Fi name and password below.
+#   3. Save it to the boot partition of the Ox64 microSD card. This is the
+#      small drive that Windows or macOS can open when you plug the card in.
+#      wifi.conf goes next to wifi.conf.example.
+#   4. Put the card back in the Ox64 and power it on. It connects by itself.
+#
+# You can also do this later: copy wifi.conf onto the card, then run
+# "ox64-wifi import-boot" and "ox64-wifi apply" on the Ox64, or just reboot.
+#
+# NOTES
+#   - The Ox64 Wi-Fi is 2.4 GHz only. 5 GHz networks will not work.
+#   - iPhone hotspot: turn on "Maximize Compatibility" so it uses 2.4 GHz.
+#   - Names and passwords are case-sensitive.
+#   - Lines starting with # are comments and are ignored.
+#   - The Wi-Fi antenna on the Ox64 is weak, so keep it close to the router.
+#   - While wifi.conf is on the card, it is read again at every boot and
+#     replaces settings saved with "ox64-wifi setup".
+
+# MODE=sta  -> join your Wi-Fi network (normal use)
+# MODE=ap   -> the Ox64 creates its own Wi-Fi network that your PC can join
+# MODE=off  -> do not connect automatically
+MODE=sta
+
+# Your Wi-Fi network name
+SSID=YourNetworkName
+
+# Your Wi-Fi password. Leave empty for an open network.
+PASSWORD=YourPassword
+
+# Only used with MODE=ap. Address of the Ox64 on its own network.
+AP_IP=169.254.4.1/16

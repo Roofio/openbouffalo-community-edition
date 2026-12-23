@@ -11,6 +11,7 @@ $BINARIES_DIR/../host/bin/mkimage -C none -A riscv -T script -d $BR2_EXTERNAL_BO
 cp $BINARIES_DIR/boot-pine64.scr $BINARIES_DIR/boot.scr
 cp $BINARIES_DIR/*.scr $TARGET_DIR/boot/
 cp $BR2_EXTERNAL_BOUFFALO_BR_PATH/board/pine64/ox64/*.cmd $TARGET_DIR/boot/
+cp $BR2_EXTERNAL_BOUFFALO_BR_PATH/board/pine64/ox64/wifi.conf.example $BINARIES_DIR/
 mkdir -p $BINARIES_DIR/extlinux/
 cp $TARGET_DIR/boot/extlinux/* $BINARIES_DIR/extlinux/
 echo "Creating Filesystem Image"
