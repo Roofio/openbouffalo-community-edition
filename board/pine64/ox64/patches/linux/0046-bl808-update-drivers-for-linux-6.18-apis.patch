@@ -9,6 +9,12 @@ Update the BL808 platform drivers to build cleanly against Linux 6.18:
 - bflb_uart, bflb-ipc, bflb-seceng: change platform_driver.remove()
   callbacks to return void
 - spi-bl808: include <linux/unaligned.h> instead of <asm/unaligned.h>
+- irq-bflb-mcu: register as an irqchip platform driver instead of using
+  IRQCHIP_DECLARE. Since Linux 6.12 the PLIC is a platform driver that
+  probes after of_irq_init(), so the early irqchip init skipped m0ic
+  ("children remain, but no parents") and devices behind it (sdhci,
+  ttyS1) never got their IRQs. platform_irqchip_probe() and
+  of_irq_get() defer the probe until the PLIC domain exists.
 
 ---
 diff --git a/drivers/crypto/bflb-seceng.c b/drivers/crypto/bflb-seceng.c
@@ -51,6 +57,56 @@ index 06020cec3..5d439381f 100644
  }
  
  static const struct of_device_id bflb_ipc_of_match[] = {
+diff --git a/drivers/irqchip/irq-bflb-mcu.c b/drivers/irqchip/irq-bflb-mcu.c
+index e02458b3d..39097885b 100644
+--- a/drivers/irqchip/irq-bflb-mcu.c
++++ b/drivers/irqchip/irq-bflb-mcu.c
+@@ -19,6 +19,8 @@
+ #include <linux/irqdomain.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/platform_device.h>
+ 
+ #define BFLB_MCU_STATUS(n)		(0x00 + 4 * (n))
+ #define BFLB_MCU_MASK(n)		(0x08 + 4 * (n))
+@@ -110,9 +112,10 @@
+ 	chained_irq_exit(chip, desc);
+ }
+ 
+-static int __init bflb_mcu_init(struct device_node *node,
+-				       struct device_node *parent)
++static int bflb_mcu_probe(struct platform_device *pdev,
++			 struct device_node *parent)
+ {
++	struct device_node *node = pdev->dev.of_node;
+ 	struct irq_domain *domain;
+ 	void __iomem *regs;
+ 	int irq, ret;
+@@ -121,9 +124,13 @@
+ 	if (IS_ERR(regs))
+ 		return PTR_ERR(regs);
+ 
+-	irq = irq_of_parse_and_map(node, 0);
++	/*
++	 * The parent PLIC is a platform driver since Linux 6.12, so it may not
++	 * be probed yet. of_irq_get() reports that as -EPROBE_DEFER.
++	 */
++	irq = of_irq_get(node, 0);
+ 	if (irq <= 0) {
+-		ret = -EINVAL;
++		ret = irq < 0 ? irq : -EINVAL;
+ 		goto out_iounmap;
+ 	}
+ 
+@@ -152,4 +159,6 @@
+ 	return ret;
+ }
+ 
+-IRQCHIP_DECLARE(bflb_mcu, "bflb,bl808-mcu-irq", bflb_mcu_init);
++IRQCHIP_PLATFORM_DRIVER_BEGIN(bflb_mcu)
++IRQCHIP_MATCH("bflb,bl808-mcu-irq", bflb_mcu_probe)
++IRQCHIP_PLATFORM_DRIVER_END(bflb_mcu)
 diff --git a/drivers/mmc/host/sdhci-bflb.c b/drivers/mmc/host/sdhci-bflb.c
 index 816bfbdc1..2cc5c5bbe 100644
 --- a/drivers/mmc/host/sdhci-bflb.c
