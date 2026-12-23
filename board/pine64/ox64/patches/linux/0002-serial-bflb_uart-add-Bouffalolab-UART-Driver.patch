@@ -18,13 +18,14 @@ Signed-off-by: Jisheng Zhang <jszhang@kernel.org>
  create mode 100644 drivers/tty/serial/bflb_uart.c
 
 diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
-index bdc568a4a..f9e61682a 100644
+index b75c7b915..3933b5c03 100644
 --- a/drivers/tty/serial/Kconfig
 +++ b/drivers/tty/serial/Kconfig
-@@ -179,6 +179,24 @@ config SERIAL_ATMEL_TTYAT
- 
- 	  Say Y if you have an external 8250/16C550 UART.  If unsure, say N.
- 
+@@ -168,6 +168,24 @@ config SERIAL_ATMEL_TTYAT
+ 	help
+ 	  Say Y here if you wish to have the internal AT91 UARTs
+ 	  appear as /dev/ttyATn (major 204, minor starting at 154)
++
 +config SERIAL_BFLB
 +	tristate "Bouffalolab serial port support"
 +	select SERIAL_CORE
@@ -42,22 +43,21 @@ index bdc568a4a..f9e61682a 100644
 +	  system console (the system console is the device which
 +	  receives all kernel messages and warnings and which allows
 +	  logins in single user mode) as /dev/ttySn.
-+
- config SERIAL_KGDB_NMI
- 	bool "Serial console over KGDB NMI debugger port"
- 	depends on KGDB_SERIAL_CONSOLE
+ 	  instead of the normal /dev/ttySn (major 4, minor starting at
+ 	  64). This is necessary if you also want other UARTs, such as
+ 	  external 8250/16C550 compatible UARTs.
 diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
-index d41234695..c3c565cea 100644
+index a2ccbc508..8a1f1371d 100644
 --- a/drivers/tty/serial/Makefile
 +++ b/drivers/tty/serial/Makefile
-@@ -26,6 +26,7 @@ obj-y += 8250/
- 
- obj-$(CONFIG_SERIAL_AMBA_PL010) += amba-pl010.o
- obj-$(CONFIG_SERIAL_AMBA_PL011) += amba-pl011.o
-+obj-$(CONFIG_SERIAL_BFLB) += bflb_uart.o
- obj-$(CONFIG_SERIAL_CLPS711X) += clps711x.o
- obj-$(CONFIG_SERIAL_PXA_NON8250) += pxa.o
- obj-$(CONFIG_SERIAL_SA1100) += sa1100.o
+@@ -28,6 +28,7 @@ obj-$(CONFIG_SERIAL_ALTERA_JTAGUART)	+= altera_jtaguart.o
+ obj-$(CONFIG_SERIAL_ALTERA_UART)	+= altera_uart.o
+ obj-$(CONFIG_SERIAL_AMBA_PL010)		+= amba-pl010.o
+ obj-$(CONFIG_SERIAL_AMBA_PL011)		+= amba-pl011.o
++obj-$(CONFIG_SERIAL_BFLB)		+= bflb_uart.o
+ obj-$(CONFIG_SERIAL_GRLIB_GAISLER_APBUART) += apbuart.o
+ obj-$(CONFIG_SERIAL_AR933X)		+= ar933x_uart.o
+ obj-$(CONFIG_SERIAL_ARC)		+= arc_uart.o
 diff --git a/drivers/tty/serial/bflb_uart.c b/drivers/tty/serial/bflb_uart.c
 new file mode 100644
 index 000000000..65f98ccf8
@@ -724,17 +724,16 @@ index 000000000..65f98ccf8
 +MODULE_AUTHOR("Jisheng Zhang <jszhang@kernel.org>");
 +MODULE_LICENSE("GPL");
 diff --git a/include/uapi/linux/serial_core.h b/include/uapi/linux/serial_core.h
-index 281fa2865..0651fcc87 100644
+index 9c007a106..fd50091d8 100644
 --- a/include/uapi/linux/serial_core.h
 +++ b/include/uapi/linux/serial_core.h
-@@ -279,4 +279,7 @@
+@@ -231,6 +231,9 @@
  /* Sunplus UART */
  #define PORT_SUNPLUS	123
  
 +/* Bouffalolab UART */
 +#define PORT_BFLB	124
 +
- #endif /* _UAPILINUX_SERIAL_CORE_H */
--- 
-2.42.0
-
+ /* Generic type identifier for ports which type is not important to userspace. */
+ #define PORT_GENERIC	(-1)
+ 

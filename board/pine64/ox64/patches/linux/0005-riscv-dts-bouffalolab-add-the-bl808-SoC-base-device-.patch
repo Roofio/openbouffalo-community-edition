@@ -14,16 +14,17 @@ Signed-off-by: Jisheng Zhang <jszhang@kernel.org>
  create mode 100644 arch/riscv/boot/dts/bouffalolab/bl808.dtsi
 
 diff --git a/arch/riscv/boot/dts/Makefile b/arch/riscv/boot/dts/Makefile
-index f60a280ab..d9329068e 100644
+index 3763d199c..f87716d1e 100644
 --- a/arch/riscv/boot/dts/Makefile
 +++ b/arch/riscv/boot/dts/Makefile
-@@ -1,5 +1,6 @@
+@@ -1,6 +1,7 @@
  # SPDX-License-Identifier: GPL-2.0
  subdir-y += allwinner
+ subdir-y += andes
 +subdir-y += bouffalolab
  subdir-y += canaan
+ subdir-y += eswin
  subdir-y += microchip
- subdir-y += renesas
 diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
 new file mode 100644
 index 000000000..c98ebb14e
@@ -104,6 +105,3 @@ index 000000000..c98ebb14e
 +		};
 +	};
 +};
--- 
-2.42.0
-

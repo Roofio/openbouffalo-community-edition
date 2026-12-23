@@ -1,0 +1,147 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] bl808: update out-of-tree drivers for Linux 6.18 APIs
+
+Update the BL808 platform drivers to build cleanly against Linux 6.18:
+- pinctrl-bflb: switch PIN_CONFIG_OUTPUT to PIN_CONFIG_LEVEL, pass chip
+  to pinctrl_gpio_request(), and return int from gpio_chip.set()
+- sdhci-bflb: switch to sdhci_pltfm_remove() and drop removed
+  sdhci_pltfm_free() call (sdhci_pltfm_init() is devm-managed)
+- bflb_uart, bflb-ipc, bflb-seceng: change platform_driver.remove()
+  callbacks to return void
+- spi-bl808: include <linux/unaligned.h> instead of <asm/unaligned.h>
+
+---
+diff --git a/drivers/crypto/bflb-seceng.c b/drivers/crypto/bflb-seceng.c
+index 3e450f06d..28c440923 100644
+--- a/drivers/crypto/bflb-seceng.c
++++ b/drivers/crypto/bflb-seceng.c
+@@ -638,14 +638,12 @@ static int bflb_seceng_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
+-static int bflb_seceng_remove(struct platform_device *pdev)
++static void bflb_seceng_remove(struct platform_device *pdev)
+ {
+ 	hwrng_unregister(&bflb_seceng_dev->hwrng);
+ 	crypto_unregister_rng(&bflb_seceng_trng_alg);
+ 
+ 	bflb_seceng_dev = NULL;
+-
+-	return 0;
+ }
+ 
+ static const struct of_device_id __maybe_unused bflb_seceng_of_match[] = {
+diff --git a/drivers/mailbox/bflb-ipc.c b/drivers/mailbox/bflb-ipc.c
+index 06020cec3..5d439381f 100644
+--- a/drivers/mailbox/bflb-ipc.c
++++ b/drivers/mailbox/bflb-ipc.c
+@@ -339,14 +339,12 @@ static int bflb_ipc_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
+-static int bflb_ipc_remove(struct platform_device *pdev)
++static void bflb_ipc_remove(struct platform_device *pdev)
+ {
+ 	struct bflb_ipc *ipc = platform_get_drvdata(pdev);
+ 
+ 	disable_irq_wake(ipc->irq);
+ 	irq_domain_remove(ipc->irq_domain);
+-
+-	return 0;
+ }
+ 
+ static const struct of_device_id bflb_ipc_of_match[] = {
+diff --git a/drivers/mmc/host/sdhci-bflb.c b/drivers/mmc/host/sdhci-bflb.c
+index 816bfbdc1..2cc5c5bbe 100644
+--- a/drivers/mmc/host/sdhci-bflb.c
++++ b/drivers/mmc/host/sdhci-bflb.c
+@@ -519,7 +519,6 @@ static int sdhci_bflb_probe(struct platform_device *pdev)
+ 
+ err_sdhci_add:
+ 	clk_disable_unprepare(pltfm_host->clk);
+-	sdhci_pltfm_free(pdev);
+ 	return ret;
+ }
+ 
+@@ -537,7 +536,7 @@ static struct platform_driver sdhci_bflb_driver = {
+ 		.of_match_table = sdhci_bflb_of_match_table,
+ 	},
+ 	.probe		= sdhci_bflb_probe,
+-	.remove		= sdhci_pltfm_unregister,
++	.remove		= sdhci_pltfm_remove,
+ };
+ 
+ module_platform_driver(sdhci_bflb_driver);
+diff --git a/drivers/pinctrl/pinctrl-bflb.c b/drivers/pinctrl/pinctrl-bflb.c
+index ff167b9f9..c7ead3a50 100644
+--- a/drivers/pinctrl/pinctrl-bflb.c
++++ b/drivers/pinctrl/pinctrl-bflb.c
+@@ -272,7 +272,7 @@ static int bflb_gpio_get(struct gpio_chip *chip, unsigned int offset)
+ }
+ 
+ //AH: Set the specified GPIO's output state
+-static void bflb_gpio_set(struct gpio_chip *chip, unsigned int offset,
++static int bflb_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 		int value)
+ {
+ 	struct bflb_gpio_pinctrl *pctl = gpiochip_get_data(chip);
+@@ -281,6 +281,8 @@ static void bflb_gpio_set(struct gpio_chip *chip, unsigned int offset,
+ 		FIELD_PREP(REG_GPIOx_O, 1) : 0);
+ 
+ 	dev_dbg(pctl->dev, "Pin %u set to value %u", offset, value);
++
++	return 0;
+ }
+ 
+ //AH: Set the specified gpio direction to input
+@@ -369,7 +371,7 @@ static int bflb_gpio_set_config(struct gpio_chip *chip, unsigned int offset,
+ 			FIELD_PREP(REG_GPIOx_SMT, !!arg));
+ 		break;
+ 
+-	case PIN_CONFIG_OUTPUT:
++	case PIN_CONFIG_LEVEL:
+ 		bflb_gpio_set_reg(pctl, offset, REG_GPIOx_OE | REG_GPIOx_O,
+ 			FIELD_PREP(REG_GPIOx_OE, 1) | FIELD_PREP(REG_GPIOx_O, !!arg));
+ 		break;
+@@ -570,7 +572,7 @@ static int bflb_gpio_request(struct gpio_chip *chip, unsigned int offset)
+ 	int ret;
+ 	struct bflb_gpio_pinctrl *pctl = gpiochip_get_data(chip);
+ 
+-	ret = pinctrl_gpio_request(chip->base + offset);
++	ret = pinctrl_gpio_request(chip, offset);
+ 
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/spi/spi-bl808.c b/drivers/spi/spi-bl808.c
+index 5ee1d82bd..ead4b720b 100644
+--- a/drivers/spi/spi-bl808.c
++++ b/drivers/spi/spi-bl808.c
+@@ -29,7 +29,7 @@
+ #include <linux/sched.h>
+ #include <linux/spi/spi.h>
+ 
+-#include <asm/unaligned.h>
++#include <linux/unaligned.h>
+ 
+ #define SPI_CONFIG			0x00
+ #define SPI_CONFIG_M_EN			BIT(0)
+diff --git a/drivers/tty/serial/bflb_uart.c b/drivers/tty/serial/bflb_uart.c
+index 5911f4899..5fb8d524a 100644
+--- a/drivers/tty/serial/bflb_uart.c
++++ b/drivers/tty/serial/bflb_uart.c
+@@ -628,14 +628,12 @@ static int bflb_uart_probe(struct platform_device *pdev)
+ 	return uart_add_one_port(&bflb_uart_driver, port);
+ }
+ 
+-static int bflb_uart_remove(struct platform_device *pdev)
++static void bflb_uart_remove(struct platform_device *pdev)
+ {
+ 	struct bflb_uart_port *bp = platform_get_drvdata(pdev);
+ 
+ 	uart_remove_one_port(&bflb_uart_driver, &bp->port);
+ 	bflb_uart_ports[bp->port.line] = NULL;
+-
+-	return 0;
+ }
+ 
+ static const struct of_device_id bflb_uart_match[] = {

@@ -12,7 +12,7 @@ Signed-off-by: Jisheng Zhang <jszhang@kernel.org>
  1 file changed, 6 insertions(+)
 
 diff --git a/arch/riscv/Kconfig.socs b/arch/riscv/Kconfig.socs
-index 6833d01e2..a4828b5a1 100644
+index 848e7149e..70b768ff1 100644
 --- a/arch/riscv/Kconfig.socs
 +++ b/arch/riscv/Kconfig.socs
 @@ -1,5 +1,11 @@
@@ -24,9 +24,6 @@ index 6833d01e2..a4828b5a1 100644
 +	help
 +	  This enables support for Bouffalolab SoC platforms.
 +
- config ARCH_MICROCHIP_POLARFIRE
- 	def_bool SOC_MICROCHIP_POLARFIRE
- 
--- 
-2.42.0
-
+ config ARCH_ANDES
+ 	bool "Andes SoCs"
+ 	depends on MMU && !XIP_KERNEL

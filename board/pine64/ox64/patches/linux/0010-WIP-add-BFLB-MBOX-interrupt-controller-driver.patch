@@ -59,12 +59,12 @@ index c98ebb14e..c5cda8d74 100644
  			compatible = "thead,c900-plic";
  			reg = <0xe0000000 0x4000000>;
 diff --git a/drivers/mailbox/Kconfig b/drivers/mailbox/Kconfig
-index bc2e265cb..dccee54c2 100644
+index 29f16f220..68584d6d4 100644
 --- a/drivers/mailbox/Kconfig
 +++ b/drivers/mailbox/Kconfig
-@@ -295,4 +295,13 @@ config QCOM_IPCC
- 	  acts as an interrupt controller for receiving interrupts from clients.
- 	  Say Y here if you want to build this driver.
+@@ -390,4 +390,13 @@ config RISCV_SBI_MPXY_MBOX
+ 	  or HS-mode hypervisor). Say Y here if you want to have this support.
+ 	  If unsure say N.
  
 +config BFLB_IPC
 +	tristate "Bouffalo Lab IPC driver"
@@ -77,13 +77,13 @@ index bc2e265cb..dccee54c2 100644
 +
  endif
 diff --git a/drivers/mailbox/Makefile b/drivers/mailbox/Makefile
-index fc9376117..02bba5d03 100644
+index 81820a4f5..0b19c5207 100644
 --- a/drivers/mailbox/Makefile
 +++ b/drivers/mailbox/Makefile
-@@ -62,3 +62,5 @@ obj-$(CONFIG_SPRD_MBOX)		+= sprd-mailbox.o
- obj-$(CONFIG_QCOM_IPCC)		+= qcom-ipcc.o
+@@ -82,3 +82,5 @@ obj-$(CONFIG_CIX_MBOX)	+= cix-mailbox.o
+ obj-$(CONFIG_BCM74110_MAILBOX)	+= bcm74110-mailbox.o
  
- obj-$(CONFIG_APPLE_MAILBOX)	+= apple-mailbox.o
+ obj-$(CONFIG_RISCV_SBI_MPXY_MBOX)	+= riscv-sbi-mpxy-mbox.o
 +
 +obj-$(CONFIG_BFLB_IPC)		+= bflb-ipc.o
 diff --git a/drivers/mailbox/bflb-ipc.c b/drivers/mailbox/bflb-ipc.c
@@ -495,6 +495,3 @@ index 000000000..1d4c4be62
 +#define BFLB_IPC_DEVICE_SDHCI		0
 +
 +#endif
--- 
-2.42.0
-

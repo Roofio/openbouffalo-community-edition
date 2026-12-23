@@ -12,10 +12,10 @@ Signed-off-by: Jisheng Zhang <jszhang@kernel.org>
  1 file changed, 6 insertions(+)
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 4cc6bf79f..af34df3f4 100644
+index 41b87ea89..1546146a1 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -3589,6 +3589,12 @@ S:	Maintained
+@@ -4480,6 +4480,12 @@ S:	Maintained
  F:	Documentation/devicetree/bindings/iio/accel/bosch,bma400.yaml
  F:	drivers/iio/accel/bma400*
  
@@ -25,9 +25,6 @@ index 4cc6bf79f..af34df3f4 100644
 +F:	Documentation/devicetree/bindings/serial/bouffalolab,uart.yaml
 +F:	drivers/tty/serial/bflb_uart.c
 +
- BPF JIT for ARM
- M:	Shubham Bansal <illusionist.neo@gmail.com>
- L:	bpf@vger.kernel.org
--- 
-2.42.0
-
+ BOSCH SENSORTEC BMI270 IMU IIO DRIVER
+ M:	Alex Lanzano <lanzano.alex@gmail.com>
+ L:	linux-iio@vger.kernel.org

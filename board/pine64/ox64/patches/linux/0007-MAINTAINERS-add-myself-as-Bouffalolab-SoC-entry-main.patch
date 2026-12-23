@@ -12,12 +12,12 @@ Signed-off-by: Jisheng Zhang <jszhang@kernel.org>
  1 file changed, 6 insertions(+)
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index af34df3f4..86f30ed3c 100644
+index 1546146a1..e0eb68159 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -18289,6 +18289,12 @@ F:	arch/riscv/
- N:	riscv
- K:	riscv
+@@ -22141,6 +22141,12 @@ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/iommu/linux.git
+ F:	Documentation/devicetree/bindings/iommu/riscv,iommu.yaml
+ F:	drivers/iommu/riscv/
  
 +RISC-V BOUFFALOLAB SOC SUPPORT
 +M:	Jisheng Zhang <jszhang@kernel.org>
@@ -28,6 +28,3 @@ index af34df3f4..86f30ed3c 100644
  RISC-V MICROCHIP FPGA SUPPORT
  M:	Conor Dooley <conor.dooley@microchip.com>
  M:	Daire McNamara <daire.mcnamara@microchip.com>
--- 
-2.42.0
-

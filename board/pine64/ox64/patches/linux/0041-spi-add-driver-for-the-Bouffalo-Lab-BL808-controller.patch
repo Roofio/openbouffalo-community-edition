@@ -17,10 +17,10 @@ Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
  create mode 100644 drivers/spi/spi-bl808.c
 
 diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
-index 8962b25..c95e900 100644
+index 1872f9d54..bc29c2d39 100644
 --- a/drivers/spi/Kconfig
 +++ b/drivers/spi/Kconfig
-@@ -215,6 +215,18 @@ config SPI_BCMBCA_HSSPI
+@@ -259,6 +259,18 @@ config SPI_BCMBCA_HSSPI
  	  that adds the capability to allow the driver to control chip select
  	  explicitly.
  
@@ -37,13 +37,13 @@ index 8962b25..c95e900 100644
 +	  will be called spi-bl808.
 +
  config SPI_BITBANG
- 	tristate "Utilities for Bitbanging SPI masters"
+ 	tristate "Utilities for Bitbanging SPI host controllers"
  	help
 diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
-index 080c2c1..9f521a0 100644
+index 1f7c06a30..ee7c3434f 100644
 --- a/drivers/spi/Makefile
 +++ b/drivers/spi/Makefile
-@@ -34,6 +34,7 @@ obj-$(CONFIG_SPI_BCM63XX_HSSPI)		+= spi-bcm63xx-hsspi.o
+@@ -39,6 +39,7 @@ obj-$(CONFIG_SPI_BCM63XX_HSSPI)		+= spi-bcm63xx-hsspi.o
  obj-$(CONFIG_SPI_BCMBCA_HSSPI)		+= spi-bcmbca-hsspi.o
  obj-$(CONFIG_SPI_BCM_QSPI)		+= spi-iproc-qspi.o spi-brcmstb-qspi.o spi-bcm-qspi.o
  obj-$(CONFIG_SPI_BITBANG)		+= spi-bitbang.o
@@ -53,7 +53,7 @@ index 080c2c1..9f521a0 100644
  obj-$(CONFIG_SPI_CADENCE_QUADSPI)	+= spi-cadence-quadspi.o
 diff --git a/drivers/spi/spi-bl808.c b/drivers/spi/spi-bl808.c
 new file mode 100644
-index 0000000..5ee1d82
+index 000000000..5ee1d82bd
 --- /dev/null
 +++ b/drivers/spi/spi-bl808.c
 @@ -0,0 +1,465 @@
