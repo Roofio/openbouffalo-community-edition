@@ -1,28 +1,32 @@
 From: Roofio <novaadage@gmail.com>
-Subject: [PATCH] mmc: sdhci-bflb: reset the SD card and the chip on reboot
+Subject: [PATCH] mmc: sdhci-bflb: reboot by restarting M0 into the BootROM
 
 Linux has no BL808 restart handler and OpenSBI has no reset driver for the
 BL808, so "reboot" printed "Restarting system" and stopped. A reset that
-does not remove power (reset button, or a software reset) leaves the SD
-card powered, because VCC-CARD is tied to the 3.3 V rail, and U-Boot then
-fails with "Card did not respond to voltage select! : -110".
+does not remove power leaves the SD card powered, because VCC-CARD is tied
+to the 3.3 V rail, and U-Boot then fails with
+"Card did not respond to voltage select! : -110".
 
 Return the card to idle (1-bit, legacy timing, 400 kHz, CMD0) from a
 reboot notifier, which runs in process context before device_shutdown(),
 while the card is still powered and mmc->ios still has a valid voltage.
-The earlier version did this from the atomic restart handler, after
-device_shutdown() had powered the MMC bus off, which warned
-"mmc0: Invalid vdd 0x0" and ran sleeping calls with interrupts disabled.
 
-Map the GLB, HBN, PDS, MM GLB and TIMER0 registers once in probe().
+Map the GLB, HBN, PDS, MM GLB, SF_CTRL and TIMER0 registers once in probe().
 
-Add a restart handler that pulses the SDH peripheral reset and then does
-the BL808 software power-on reset the same way as the Bouffalo SDK
-GLB_SW_POR_Reset(): switch the DSP (D0) and MCU (M0) clocks to RC32M with
-no divider, then clear/set/clear GLB swrst_cfg2 bit 0. The earlier version
-skipped the clock switch, and on hardware the CPU stopped but the board
-never booted again. If the chip is still running 500 ms later, arm the
-TIMER0 watchdog in reset mode as a second full-chip reset source.
+On hardware, the BL808 software power-on reset (GLB swrst_cfg2 bit 0),
+with or without the SDK clock switch to RC32M, stopped D0 but the board
+never booted again. blwnet loads the Wi-Fi firmware into M0 and sets the
+M0 reset address (PDS cpu_core_cfg14) to 0x53f00000. The reference manual
+reset table shows the PDS registers are not reset by software power-on
+reset, watchdog reset or the reset pin. So after such a reset M0 restarts
+in the Wi-Fi firmware instead of the BootROM and never reloads the
+LowLoad, which leaves D0 silent.
+
+The restart handler therefore halts M0, sets its reset address back to the
+BootROM (0x90000000), clears the flash image offsets, and releases M0, so
+the BootROM boots the LowLoad again like a power cycle. The software
+power-on reset and the TIMER0 watchdog are kept as fallbacks, with
+messages showing how far the restart got.
 
 --- a/drivers/mmc/host/sdhci-bflb.c
 +++ b/drivers/mmc/host/sdhci-bflb.c
@@ -41,7 +45,7 @@ TIMER0 watchdog in reset mode as a second full-chip reset source.
  
  #include "sdhci-pltfm.h"
  
-@@ -68,6 +72,302 @@
+@@ -68,6 +72,364 @@
  	return intmask & ~stale;
  }
  
@@ -124,6 +128,16 @@ TIMER0 watchdog in reset mode as a second full-chip reset source.
 +#define BFLB_WDT_KEY1			0xbaba
 +#define BFLB_WDT_KEY2			0xeb10
 +
++#define BFLB_PDS_CPU_CORE_CFG1		0x114
++#define BFLB_PDS_MCU1_CLK_EN		BIT(8)
++#define BFLB_PDS_CPU_CORE_CFG14		0x148	/* M0 (E906/E907) reset address */
++#define BFLB_SWRST_CPU_RESET		BIT(1)	/* M0 reset, level: 1 = held in reset */
++#define BFLB_M0_BOOTROM_ADDR		0x90000000
++
++#define BFLB_SF_CTRL_BASE		0x2000b000
++#define BFLB_SF_ID0_OFFSET		0xa0
++#define BFLB_SF_ID1_OFFSET		0xa4
++
 +/* Private mmc core helpers (exported, but declared in drivers/mmc/core/core.h). */
 +extern int __mmc_claim_host(struct mmc_host *host, void *ctx, atomic_t *abort);
 +extern void mmc_release_host(struct mmc_host *host);
@@ -134,6 +148,7 @@ TIMER0 watchdog in reset mode as a second full-chip reset source.
 +static void __iomem *sdhci_bflb_pds;
 +static void __iomem *sdhci_bflb_mm_glb;
 +static void __iomem *sdhci_bflb_timer0;
++static void __iomem *sdhci_bflb_sf;
 +
 +static void sdhci_bflb_prepare_card_for_reset(struct sdhci_host *host)
 +{
@@ -300,15 +315,60 @@ TIMER0 watchdog in reset mode as a second full-chip reset source.
 +	writel(val | BFLB_TIMER_WE, sdhci_bflb_timer0 + BFLB_TIMER_WMER);
 +}
 +
++/*
++ * Send M0 back to the BootROM.
++ *
++ * blwnet loads the Wi-Fi firmware into M0 and points the M0 reset address
++ * (PDS cpu_core_cfg14) at it (0x53f00000).  The reference manual's reset
++ * table shows the PDS registers are not reset by software power-on reset,
++ * watchdog reset or the reset pin, only by a real power cycle.  So after a
++ * software reset M0 restarts in the Wi-Fi firmware instead of the BootROM,
++ * never reloads the M0/D0 LowLoad from SPI flash, and D0 stays silent.
++ * Put the BootROM address back before resetting M0.
++ */
++static void sdhci_bflb_restart_m0_into_bootrom(void)
++{
++	u32 val, old;
++
++	old = readl(sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG14);
++
++	/* Clear flash image offsets left by the M0 LowLoad, in case they survive. */
++	if (sdhci_bflb_sf) {
++		writel(0, sdhci_bflb_sf + BFLB_SF_ID0_OFFSET);
++		writel(0, sdhci_bflb_sf + BFLB_SF_ID1_OFFSET);
++	}
++
++	/* Halt M0: disable its clock, then hold it in reset. */
++	val = readl(sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	writel(val & ~BFLB_PDS_MCU1_CLK_EN, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	udelay(1);
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val | BFLB_SWRST_CPU_RESET, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++
++	writel(BFLB_M0_BOOTROM_ADDR, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG14);
++
++	pr_emerg("sdhci-bflb: M0 reset address 0x%08x -> 0x%08x, restarting M0 into BootROM\n",
++		 old, BFLB_M0_BOOTROM_ADDR);
++
++	/* Release M0: enable its clock, then release reset. */
++	val = readl(sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	writel(val | BFLB_PDS_MCU1_CLK_EN, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	udelay(1);
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val & ~BFLB_SWRST_CPU_RESET, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++}
++
 +static int sdhci_bflb_restart(struct notifier_block *nb, unsigned long action,
 +			      void *data)
 +{
 +	u32 val;
 +
-+	if (!sdhci_bflb_glb) {
-+		pr_emerg("sdhci-bflb: GLB not mapped, cannot reset the chip\n");
++	if (!sdhci_bflb_glb || !sdhci_bflb_pds) {
++		pr_emerg("sdhci-bflb: GLB/PDS not mapped, cannot reset the chip\n");
 +		return NOTIFY_DONE;
 +	}
++
++	pr_emerg("sdhci-bflb: restart handler entered\n");
 +
 +	/* Pulse the SDH peripheral reset so the controller starts clean. */
 +	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG0);
@@ -316,6 +376,12 @@ TIMER0 watchdog in reset mode as a second full-chip reset source.
 +	udelay(10);
 +	writel(val & ~BFLB_SWRST_S1_EXT_SDH, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG0);
 +	udelay(10);
++
++	sdhci_bflb_restart_m0_into_bootrom();
++
++	/* Give the BootROM/LowLoad time to take over and stop D0. */
++	mdelay(2000);
++	pr_emerg("sdhci-bflb: M0 BootROM restart did not restart D0, trying software power-on reset\n");
 +
 +	sdhci_bflb_clocks_to_rc32m();
 +
@@ -344,7 +410,7 @@ TIMER0 watchdog in reset mode as a second full-chip reset source.
  static u16 sdhci_bflb_readw(struct sdhci_host *host, int reg)
  {
  	u16 ret;
-@@ -144,6 +444,18 @@
+@@ -144,6 +506,19 @@
  	if (ret)
  		goto err_sdhci_add;
  
@@ -355,6 +421,7 @@ TIMER0 watchdog in reset mode as a second full-chip reset source.
 +	sdhci_bflb_pds = ioremap(BFLB_PDS_BASE, 0x200);
 +	sdhci_bflb_mm_glb = ioremap(BFLB_MM_GLB_BASE, 0x100);
 +	sdhci_bflb_timer0 = ioremap(BFLB_TIMER0_BASE, BFLB_TIMER0_SIZE);
++	sdhci_bflb_sf = ioremap(BFLB_SF_CTRL_BASE, 0x100);
 +	if (!sdhci_bflb_glb)
 +		dev_warn(&pdev->dev, "cannot map GLB, reboot will not reset the chip\n");
 +	register_reboot_notifier(&sdhci_bflb_reboot_nb);
