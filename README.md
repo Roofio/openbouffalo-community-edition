@@ -10,7 +10,7 @@ Before flashing, note a few hardware quirks that trip up most first-time setups:
 
 - **Neither USB port provides serial or flashing.** The micro-USB port is power-only (5V), and the USB-C port is power + OTG (disabled by default in Linux). You need a **3.3V USB-to-UART adapter**.
 - **2,000,000 baud serial console:** The default Linux console runs at `2000000` baud (8N1, no flow control). Many cheap adapters fail or garble output at this speed:
-  - **Known working:** Raspberry Pi Pico / Waveshare RP2040-Zero running UART bridge firmware (e.g. `picoprobe`), or an STM32 Bluepill Serial Monster.
+  - **Known working:** Raspberry Pi Pico / Waveshare RP2040-Zero running UART bridge firmware (see [USB-to-UART Adapter](#usb-to-uart-adapter-ox64-picoprobeuf2)), or an STM32 Bluepill Serial Monster.
   - **Known problematic:** FT232RL (often fails to flash) and CP2102 (garbles output at 2,000,000 baud).
 - **Power:** Use a solid 5V power supply (wall charger or powered hub) when booting from microSD.
 
@@ -26,6 +26,39 @@ Always cross **TX <-> RX** and connect **GND** between your 3.3V UART adapter an
 | **Linux Console** (`2000000` baud) | Pin 32 (`GPIO16`) | `TXD` | Adapter **RX** |
 | **Linux Console** | Pin 31 (`GPIO17`) | `RXD` | Adapter **TX** |
 | **Linux Console** | Pin 33 | `GND` | Adapter **GND** |
+
+---
+
+## USB-to-UART Adapter (`ox64-picoprobe.uf2`)
+
+A **Raspberry Pi Pico** or **Waveshare RP2040-Zero** makes a reliable 3.3V USB-to-UART adapter for the Ox64.
+
+- **One firmware does both jobs.** Flash [`tools/uart/ox64-picoprobe.uf2`](tools/uart/ox64-picoprobe.uf2) to the Pico/RP2040-Zero and it handles both BL808 flashing at 2 Mbps and the 2,000,000 baud Linux console.
+  - To flash it: hold the **BOOTSEL** button on the Pico while plugging it into USB, then drag-and-drop `ox64-picoprobe.uf2` onto the `RPI-RP2` drive that appears.
+  - Upstream source: [Kris-Sekula/Pine64_Ox64_SBC `uart/picoprobe.uf2`](https://github.com/Kris-Sekula/Pine64_Ox64_SBC/raw/main/uart/picoprobe.uf2). Thanks to Kris Sekula for making this firmware available.
+- **Warning:** The stock Raspberry Pi `debugprobe_on_pico.uf2` works for the Linux console, but it **breaks the BL808 bootloader `send sync` handshake**, so flashing fails. Use `ox64-picoprobe.uf2` instead.
+
+### Wiring
+
+Use the **Ox64 pin numbers** printed on the board (not breadboard row numbers). Always cross TX <-> RX.
+
+**Flashing (UART0):** hold **BOOT** while powering on the Ox64.
+
+| Ox64 Pin | Ox64 Signal | Adapter Pin |
+|---|---|---|
+| Pin 1 | `GPIO14` (TX) | RX (`GP5`) |
+| Pin 2 | `GPIO15` (RX) | TX (`GP4`) |
+| Pin 3 | `GND` | `GND` |
+
+**Linux console (UART3):** 2,000,000 baud, 8N1, no flow control. Log in as `root` (no password).
+
+| Ox64 Pin | Ox64 Signal | Adapter Pin |
+|---|---|---|
+| Pin 32 | `GPIO16` (TX) | RX (`GP5`) |
+| Pin 31 | `GPIO17` (RX) | TX (`GP4`) |
+| Pin 33 | `GND` | `GND` |
+
+On a full-size Pico, **Port 1** (`GP12`/`GP13`) exposes a second UART at the same time, so you can keep both the flashing and console connections wired and just switch COM ports if you like.
 
 ---
 
@@ -70,9 +103,39 @@ Grab the release archive for your board (`bl808-linux-pine64_ox64_full_defconfig
 
 ---
 
-## Building from Source
+## Wi-Fi Setup & Antenna Note
+
+The full image includes Wi-Fi support (`blctl`). Wi-Fi is **2.4 GHz only**. From the Linux console:
+
+```sh
+blctl connect_ap "<SSID>" "<password>"
+sleep 5
+blctl get_link_status
+udhcpc -i bleth0
+ping -c 4 1.1.1.1
+```
+
+`blctl get_link_status` reports `UP` with the RSSI once connected.
+
+To scan for networks, run `blctl wifi_scan`, **wait a few seconds** (the scan runs in the background), then run `blctl wifi_scan_results`. Running `wifi_scan_results` immediately can show stale or empty results.
+
+> **Antenna note:** The Ox64's onboard ceramic chip antenna has a very short range. Pine64's own wiki warns: *"Unfortunately the WiFi range leaves something to be desired."* Metal breadboard contact strips underneath the board detune 2.4 GHz even further. If your network doesn't show up or won't connect, test with the Ox64 close to your router, or use a 2.4 GHz phone/PC hotspot right next to the board. On an iPhone hotspot, turn on **Maximize Compatibility** so it broadcasts on 2.4 GHz.
+
+---
+
+## Build Your Own Image (Linux & Windows WSL2)
 
 > **Important:** Buildroot **must** be pinned to **`2022.11.1`** (latest Buildroot `master` will not build this overlay). On Windows, build inside WSL2 (e.g., `Ubuntu-24.04`) on the Linux filesystem (`~/...`), not `/mnt/c/`.
+
+1. **Windows only:** install WSL2 with Ubuntu 24.04 (from PowerShell: `wsl --install -d Ubuntu-24.04`), then open the Ubuntu terminal.
+2. Install the build dependencies:
+
+```bash
+sudo apt update
+sudo apt install -y build-essential git wget cpio unzip rsync bc file python3
+```
+
+3. Clone Buildroot `2022.11.1` and this repository, then build:
 
 ```bash
 mkdir -p ~/ox64 && cd ~/ox64
@@ -83,6 +146,10 @@ cd buildroot
 make BR2_EXTERNAL=$BR_BOUFFALO_OVERLAY_PATH pine64_ox64_full_defconfig
 make -j$(nproc)
 ```
+
+4. When the build finishes, the images are in `output/images/`:
+   - `m0_lowload_bl808_m0.bin`, `d0_lowload_bl808_d0.bin`, `bl808-firmware.bin` — SPI NOR flash images
+   - `sdcard.img` — microSD card image
 
 For the minimal image, use `pine64_ox64_defconfig` instead of `pine64_ox64_full_defconfig`.
 
