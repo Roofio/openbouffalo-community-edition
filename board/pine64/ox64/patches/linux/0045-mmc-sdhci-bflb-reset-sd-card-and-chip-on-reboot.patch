@@ -1,0 +1,434 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] mmc: sdhci-bflb: fix soft reboot of the Ox64
+
+Linux has no BL808 restart handler and OpenSBI has no reset driver for the
+BL808, so "reboot" printed "Restarting system" and stopped. A reset that
+does not remove power leaves the SD card powered, because VCC-CARD is tied
+to the 3.3 V rail, and U-Boot then fails with
+"Card did not respond to voltage select! : -110".
+
+Two things are needed for a soft reboot:
+
+1. Return the SD card to idle (1-bit, legacy timing, 400 kHz, CMD0) from a
+   reboot notifier, which runs in process context before device_shutdown(),
+   while the card is still powered and mmc->ios still has a valid voltage.
+
+2. Point M0 back at the BootROM before resetting the chip. blwnet loads the
+   Wi-Fi firmware into M0 and sets the M0 reset address (PDS
+   cpu_core_cfg14) to 0x53f00000. The reference manual reset table shows
+   the PDS registers are not reset by software power-on reset, watchdog
+   reset or the reset pin. So after such a reset M0 restarted in the Wi-Fi
+   firmware instead of the BootROM and never reloaded the LowLoad, which
+   left D0 silent. Halt M0, set its reset address back to the BootROM
+   (0x90000000), clear the flash image offsets, and release M0 from reset
+   again. M0 must be released before the reset: a build that left M0 held in
+   reset hung at "Restarting system", so the M0 reset state survives the
+   software power-on reset as well. Then do the BL808
+   software power-on reset the way the Bouffalo SDK GLB_SW_POR_Reset()
+   does (clocks to RC32M, then clear/set/clear GLB swrst_cfg2 bit 0). The
+   TIMER0 watchdog is kept as a fallback.
+
+The reset registers are mapped once in probe().
+
+Tested on an Ox64 with M0 released before the reset: reboot returns
+through LowLoad, OpenSBI and U-Boot, the SD card initialises without
+-110, and Linux and Wi-Fi come back.
+
+--- a/drivers/mmc/host/sdhci-bflb.c
++++ b/drivers/mmc/host/sdhci-bflb.c
+@@ -3,10 +3,14 @@
+ #include <linux/clk.h>
+ #include <linux/err.h>
+ #include <linux/bits.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/mmc/core.h>
+ #include <linux/mmc/host.h>
++#include <linux/mmc/mmc.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/reboot.h>
+ 
+ #include "sdhci-pltfm.h"
+ 
+@@ -68,6 +72,360 @@
+ 	return intmask & ~stale;
+ }
+ 
++/*
++ * Software reboot support.
++ *
++ * The SD card's VDD (VCC-CARD) is tied to the board's 3.3 V rail, so a reset
++ * that does not remove power leaves the card powered and in whatever state
++ * Linux left it in (4-bit bus, selected, possibly mid-transfer).  U-Boot then
++ * fails to initialise it ("Card did not respond to voltage select! : -110")
++ * until the board is unplugged.  Put the card back into the idle state with
++ * CMD0 before the reset, at the low identification clock and 1-bit bus width.
++ *
++ * This is done from a reboot notifier: it runs in process context, before
++ * device_shutdown(), while the card is still powered and selected by the MMC
++ * core, so mmc->ios still describes the real bus state.  It must not be done
++ * from the restart handler, which runs in atomic context with interrupts off
++ * after device_shutdown() has already powered the MMC bus off (ios.vdd == 0).
++ *
++ * OpenSBI on the BL808 has no reset driver ("Platform Reboot Device: ---"),
++ * and the kernel has no BL808 restart handler, so "reboot" only prints
++ * "Restarting system" and stops.  The restart handler therefore performs the
++ * BL808 software power-on reset exactly as the Bouffalo SDK GLB_SW_POR_Reset()
++ * does: first switch the DSP (D0) and MCU (M0) clocks to the RC32M oscillator
++ * with no divider, then clear/set/clear GLB swrst_cfg2 bit 0.  If the chip is
++ * still running afterwards, the TIMER0 watchdog is armed as a second full-chip
++ * reset source (the reference manual groups watchdog reset with software
++ * power-on reset).
++ */
++#define BFLB_GLB_SIZE			0x1000
++#define BFLB_GLB_SYS_CFG0		0x090
++#define BFLB_GLB_SYS_CFG1		0x094
++#define BFLB_SYS_CFG0_HCLK_DIV		GENMASK(15, 8)
++#define BFLB_SYS_CFG0_BCLK_DIV		GENMASK(23, 16)
++#define BFLB_SYS_CFG1_BCLK_DIV_ACT	BIT(0)
++#define BFLB_SYS_CFG1_BCLK_PROT_DONE	BIT(2)
++#define BFLB_SYS_CFG1_PICO_DIV_ACT	BIT(16)
++#define BFLB_SYS_CFG1_PICO_PROT_DONE	BIT(18)
++#define BFLB_GLB_SWRST_CFG0		0x540
++#define BFLB_SWRST_S1_EXT_SDH		BIT(22)
++#define BFLB_GLB_SWRST_CFG2		0x548
++#define BFLB_SWRST_PWRON_RST		BIT(0)
++#define BFLB_WL_WDT_RESET_MM_EN		BIT(6)
++#define BFLB_GLB_CGEN_CFG1		0x584
++#define BFLB_CGEN_S1A_TIMER		BIT(21)
++
++#define BFLB_HBN_BASE			0x2000f000
++#define BFLB_HBN_GLB			0x30
++#define BFLB_HBN_ROOT_CLK_SEL		GENMASK(1, 0)
++
++#define BFLB_PDS_BASE			0x2000e000
++#define BFLB_PDS_CPU_CORE_CFG7		0x12c
++#define BFLB_PDS_PICO_DIV		GENMASK(7, 0)
++
++#define BFLB_MM_GLB_BASE		0x30007000
++#define BFLB_MM_CLK_CTRL_CPU		0x00
++#define BFLB_MM_XCLK_CLK_SEL		BIT(10)	/* 0: RC32M, 1: XTAL */
++#define BFLB_MM_CPU_ROOT_CLK_SEL	BIT(11)	/* 0: XCLK, 1: PLL */
++#define BFLB_MM_BCLK2X_DIV_ACT		BIT(18)
++#define BFLB_MM_BCLK2X_PROT_DONE	BIT(20)
++#define BFLB_MM_CLK_CPU			0x04
++#define BFLB_MM_CPU_CLK_DIV		GENMASK(7, 0)
++#define BFLB_MM_BCLK2X_DIV		GENMASK(23, 16)
++
++/* TIMER0 (wireless/MCU side) watchdog */
++#define BFLB_TIMER0_BASE		0x2000a500
++#define BFLB_TIMER0_SIZE		0x100
++#define BFLB_TIMER_TCCR			0x00
++#define BFLB_TIMER_CS_WDT		GENMASK(11, 8)
++#define BFLB_TIMER_CS_WDT_32K		1
++#define BFLB_TIMER_WMER			0x64
++#define BFLB_TIMER_WE			BIT(0)
++#define BFLB_TIMER_WRIE			BIT(1)	/* 1: reset, 0: interrupt */
++#define BFLB_TIMER_WMR			0x68
++#define BFLB_TIMER_WCR			0x98
++#define BFLB_TIMER_WFAR			0x9c
++#define BFLB_TIMER_WSAR			0xa0
++#define BFLB_TIMER_TCDR			0xbc
++#define BFLB_TIMER_WCDR			GENMASK(31, 24)
++#define BFLB_WDT_KEY1			0xbaba
++#define BFLB_WDT_KEY2			0xeb10
++
++#define BFLB_PDS_CPU_CORE_CFG1		0x114
++#define BFLB_PDS_MCU1_CLK_EN		BIT(8)
++#define BFLB_PDS_CPU_CORE_CFG14		0x148	/* M0 (E906/E907) reset address */
++#define BFLB_SWRST_CPU_RESET		BIT(1)	/* M0 reset, level: 1 = held in reset */
++#define BFLB_M0_BOOTROM_ADDR		0x90000000
++
++#define BFLB_SF_CTRL_BASE		0x2000b000
++#define BFLB_SF_ID0_OFFSET		0xa0
++#define BFLB_SF_ID1_OFFSET		0xa4
++
++/* Private mmc core helpers (exported, but declared in drivers/mmc/core/core.h). */
++extern int __mmc_claim_host(struct mmc_host *host, void *ctx, atomic_t *abort);
++extern void mmc_release_host(struct mmc_host *host);
++
++static struct sdhci_host *sdhci_bflb_host;
++static void __iomem *sdhci_bflb_glb;
++static void __iomem *sdhci_bflb_hbn;
++static void __iomem *sdhci_bflb_pds;
++static void __iomem *sdhci_bflb_mm_glb;
++static void __iomem *sdhci_bflb_timer0;
++static void __iomem *sdhci_bflb_sf;
++
++static void sdhci_bflb_prepare_card_for_reset(struct sdhci_host *host)
++{
++	struct mmc_host *mmc = host->mmc;
++	struct mmc_command cmd = {};
++	struct mmc_ios ios;
++
++	__mmc_claim_host(mmc, NULL, NULL);
++
++	/*
++	 * Keep the current voltage and power mode; only drop back to 1-bit,
++	 * legacy timing and the ~400 kHz identification clock.  Forcing
++	 * MMC_POWER_ON with a zero ios.vdd makes sdhci warn "Invalid vdd".
++	 */
++	ios = mmc->ios;
++	if (ios.power_mode == MMC_POWER_OFF || !ios.clock) {
++		dev_info(mmc_dev(mmc),
++			 "reboot: SD bus already powered off, skipping CMD0\n");
++		goto out;
++	}
++	ios.bus_width = MMC_BUS_WIDTH_1;
++	ios.timing = MMC_TIMING_LEGACY;
++	ios.clock = 400000;
++	ios.chip_select = MMC_CS_HIGH;
++	mmc->ops->set_ios(mmc, &ios);
++	mmc->ios = ios;
++	mdelay(2);
++
++	/* CMD0: GO_IDLE_STATE.  Broadcast command, no response. */
++	cmd.opcode = MMC_GO_IDLE_STATE;
++	cmd.arg = 0;
++	cmd.flags = MMC_RSP_NONE | MMC_CMD_BC;
++	mmc_wait_for_cmd(mmc, &cmd, 3);
++	mdelay(2);
++
++	/* Leave DAT3/nCS released again. */
++	ios.chip_select = MMC_CS_DONTCARE;
++	mmc->ops->set_ios(mmc, &ios);
++	mmc->ios = ios;
++
++	dev_info(mmc_dev(mmc), "reboot: SD card returned to idle (CMD0)\n");
++out:
++	mmc_release_host(mmc);
++}
++
++static int sdhci_bflb_reboot_notify(struct notifier_block *nb,
++				    unsigned long action, void *data)
++{
++	if (action == SYS_RESTART && sdhci_bflb_host)
++		sdhci_bflb_prepare_card_for_reset(sdhci_bflb_host);
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block sdhci_bflb_reboot_nb = {
++	.notifier_call = sdhci_bflb_reboot_notify,
++};
++
++static void sdhci_bflb_wait_bit(void __iomem *reg, u32 bit)
++{
++	int timeout = 1024;
++
++	while (--timeout && !(readl(reg) & bit))
++		cpu_relax();
++}
++
++/* Same clock setup as the Bouffalo SDK GLB_SW_POR_Reset(). */
++static void sdhci_bflb_clocks_to_rc32m(void)
++{
++	u32 val;
++
++	if (sdhci_bflb_mm_glb) {
++		/* DSP (D0): XCLK = RC32M, root = XCLK, no divider */
++		val = readl(sdhci_bflb_mm_glb + BFLB_MM_CLK_CTRL_CPU);
++		val &= ~(BFLB_MM_XCLK_CLK_SEL | BFLB_MM_CPU_ROOT_CLK_SEL);
++		writel(val, sdhci_bflb_mm_glb + BFLB_MM_CLK_CTRL_CPU);
++
++		val = readl(sdhci_bflb_mm_glb + BFLB_MM_CLK_CPU);
++		val &= ~(BFLB_MM_CPU_CLK_DIV | BFLB_MM_BCLK2X_DIV);
++		writel(val, sdhci_bflb_mm_glb + BFLB_MM_CLK_CPU);
++
++		val = readl(sdhci_bflb_mm_glb + BFLB_MM_CLK_CTRL_CPU);
++		writel(val | BFLB_MM_BCLK2X_DIV_ACT,
++		       sdhci_bflb_mm_glb + BFLB_MM_CLK_CTRL_CPU);
++		sdhci_bflb_wait_bit(sdhci_bflb_mm_glb + BFLB_MM_CLK_CTRL_CPU,
++				    BFLB_MM_BCLK2X_PROT_DONE);
++	}
++
++	if (sdhci_bflb_hbn && sdhci_bflb_glb) {
++		/* MCU (M0): XCLK = RC32M, root = XCLK, no divider */
++		val = readl(sdhci_bflb_hbn + BFLB_HBN_GLB);
++		val &= ~BFLB_HBN_ROOT_CLK_SEL;
++		writel(val, sdhci_bflb_hbn + BFLB_HBN_GLB);
++
++		val = readl(sdhci_bflb_glb + BFLB_GLB_SYS_CFG0);
++		val &= ~(BFLB_SYS_CFG0_HCLK_DIV | BFLB_SYS_CFG0_BCLK_DIV);
++		writel(val, sdhci_bflb_glb + BFLB_GLB_SYS_CFG0);
++
++		val = readl(sdhci_bflb_glb + BFLB_GLB_SYS_CFG1);
++		writel(val | BFLB_SYS_CFG1_BCLK_DIV_ACT,
++		       sdhci_bflb_glb + BFLB_GLB_SYS_CFG1);
++		sdhci_bflb_wait_bit(sdhci_bflb_glb + BFLB_GLB_SYS_CFG1,
++				    BFLB_SYS_CFG1_BCLK_PROT_DONE);
++
++		if (sdhci_bflb_pds) {
++			val = readl(sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG7);
++			val &= ~BFLB_PDS_PICO_DIV;
++			writel(val, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG7);
++
++			val = readl(sdhci_bflb_glb + BFLB_GLB_SYS_CFG1);
++			writel(val | BFLB_SYS_CFG1_PICO_DIV_ACT,
++			       sdhci_bflb_glb + BFLB_GLB_SYS_CFG1);
++			sdhci_bflb_wait_bit(sdhci_bflb_glb + BFLB_GLB_SYS_CFG1,
++					    BFLB_SYS_CFG1_PICO_PROT_DONE);
++		}
++	}
++}
++
++static void sdhci_bflb_wdt_unlock(void)
++{
++	writew(BFLB_WDT_KEY1, sdhci_bflb_timer0 + BFLB_TIMER_WFAR);
++	writew(BFLB_WDT_KEY2, sdhci_bflb_timer0 + BFLB_TIMER_WSAR);
++}
++
++/* Arm the TIMER0 watchdog in reset mode, ~100 ms (32 kHz clock, div 1). */
++static void sdhci_bflb_arm_watchdog(void)
++{
++	u32 val;
++
++	if (!sdhci_bflb_timer0)
++		return;
++
++	/* Let the wireless-side watchdog reset the MM (D0) domain too. */
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val | BFLB_WL_WDT_RESET_MM_EN, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++
++	val = readl(sdhci_bflb_glb + BFLB_GLB_CGEN_CFG1);
++	writel(val | BFLB_CGEN_S1A_TIMER, sdhci_bflb_glb + BFLB_GLB_CGEN_CFG1);
++
++	sdhci_bflb_wdt_unlock();
++	val = readl(sdhci_bflb_timer0 + BFLB_TIMER_WMER);
++	val &= ~BFLB_TIMER_WE;
++	val |= BFLB_TIMER_WRIE;
++	writel(val, sdhci_bflb_timer0 + BFLB_TIMER_WMER);
++
++	val = readl(sdhci_bflb_timer0 + BFLB_TIMER_TCCR);
++	val &= ~BFLB_TIMER_CS_WDT;
++	val |= BFLB_TIMER_CS_WDT_32K << 8;
++	writel(val, sdhci_bflb_timer0 + BFLB_TIMER_TCCR);
++
++	val = readl(sdhci_bflb_timer0 + BFLB_TIMER_TCDR);
++	val &= ~BFLB_TIMER_WCDR;
++	writel(val, sdhci_bflb_timer0 + BFLB_TIMER_TCDR);
++
++	sdhci_bflb_wdt_unlock();
++	writew(3200, sdhci_bflb_timer0 + BFLB_TIMER_WMR);
++
++	sdhci_bflb_wdt_unlock();
++	val = readl(sdhci_bflb_timer0 + BFLB_TIMER_WCR);
++	writel(val | BIT(0), sdhci_bflb_timer0 + BFLB_TIMER_WCR);
++
++	sdhci_bflb_wdt_unlock();
++	val = readl(sdhci_bflb_timer0 + BFLB_TIMER_WMER);
++	writel(val | BFLB_TIMER_WE, sdhci_bflb_timer0 + BFLB_TIMER_WMER);
++}
++
++/*
++ * Point M0 back at the BootROM.
++ *
++ * blwnet loads the Wi-Fi firmware into M0 and points the M0 reset address
++ * (PDS cpu_core_cfg14) at it (0x53f00000).  The reference manual's reset
++ * table shows the PDS registers are not reset by software power-on reset,
++ * watchdog reset or the reset pin, only by a real power cycle.  So after a
++ * software reset M0 restarts in the Wi-Fi firmware instead of the BootROM,
++ * never reloads the M0/D0 LowLoad from SPI flash, and D0 stays silent.
++ * Put the BootROM address back before the software power-on reset, and
++ * release M0 from reset again afterwards: the M0 reset state survives the
++ * software power-on reset too, so leaving M0 halted leaves the chip stuck.
++ */
++static void sdhci_bflb_point_m0_to_bootrom(void)
++{
++	u32 val;
++
++	/* Clear flash image offsets left by the M0 LowLoad, in case they survive. */
++	if (sdhci_bflb_sf) {
++		writel(0, sdhci_bflb_sf + BFLB_SF_ID0_OFFSET);
++		writel(0, sdhci_bflb_sf + BFLB_SF_ID1_OFFSET);
++	}
++
++	/* Halt M0: disable its clock, then hold it in reset. */
++	val = readl(sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	writel(val & ~BFLB_PDS_MCU1_CLK_EN, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	udelay(1);
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val | BFLB_SWRST_CPU_RESET, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++
++	writel(BFLB_M0_BOOTROM_ADDR, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG14);
++
++	/*
++	 * Release M0 again.  Build #5, which released M0 here, rebooted on
++	 * hardware; build #6 left M0 held in reset and hung at "Restarting
++	 * system", so the M0 reset state survives the software power-on reset.
++	 */
++	val = readl(sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	writel(val | BFLB_PDS_MCU1_CLK_EN, sdhci_bflb_pds + BFLB_PDS_CPU_CORE_CFG1);
++	udelay(1);
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val & ~BFLB_SWRST_CPU_RESET, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++}
++
++static int sdhci_bflb_restart(struct notifier_block *nb, unsigned long action,
++			      void *data)
++{
++	u32 val;
++
++	if (!sdhci_bflb_glb || !sdhci_bflb_pds) {
++		pr_emerg("sdhci-bflb: GLB/PDS not mapped, cannot reset the chip\n");
++		return NOTIFY_DONE;
++	}
++
++	/* Pulse the SDH peripheral reset so the controller starts clean. */
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG0);
++	writel(val | BFLB_SWRST_S1_EXT_SDH, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG0);
++	udelay(10);
++	writel(val & ~BFLB_SWRST_S1_EXT_SDH, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG0);
++	udelay(10);
++
++	sdhci_bflb_point_m0_to_bootrom();
++	mdelay(10);
++
++	sdhci_bflb_clocks_to_rc32m();
++
++	/* Software power-on reset: clear, set, clear (Bouffalo SDK GLB_SW_POR_Reset). */
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val & ~BFLB_SWRST_PWRON_RST, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val | BFLB_SWRST_PWRON_RST, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	val = readl(sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++	writel(val & ~BFLB_SWRST_PWRON_RST, sdhci_bflb_glb + BFLB_GLB_SWRST_CFG2);
++
++	mdelay(500);
++	pr_emerg("sdhci-bflb: software power-on reset did not restart, arming watchdog\n");
++	sdhci_bflb_arm_watchdog();
++
++	mdelay(1000);
++	pr_emerg("sdhci-bflb: watchdog reset did not restart the system\n");
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block sdhci_bflb_restart_nb = {
++	.notifier_call = sdhci_bflb_restart,
++	.priority = 200,
++};
++
+ static u16 sdhci_bflb_readw(struct sdhci_host *host, int reg)
+ {
+ 	u16 ret;
+@@ -144,6 +502,19 @@
+ 	if (ret)
+ 		goto err_sdhci_add;
+ 
++	sdhci_bflb_host = host;
++	/* Map the reset/clock registers once; the restart handler is atomic. */
++	sdhci_bflb_glb = ioremap(BFLB_GLB_BASE, BFLB_GLB_SIZE);
++	sdhci_bflb_hbn = ioremap(BFLB_HBN_BASE, 0x100);
++	sdhci_bflb_pds = ioremap(BFLB_PDS_BASE, 0x200);
++	sdhci_bflb_mm_glb = ioremap(BFLB_MM_GLB_BASE, 0x100);
++	sdhci_bflb_timer0 = ioremap(BFLB_TIMER0_BASE, BFLB_TIMER0_SIZE);
++	sdhci_bflb_sf = ioremap(BFLB_SF_CTRL_BASE, 0x100);
++	if (!sdhci_bflb_glb)
++		dev_warn(&pdev->dev, "cannot map GLB, reboot will not reset the chip\n");
++	register_reboot_notifier(&sdhci_bflb_reboot_nb);
++	register_restart_handler(&sdhci_bflb_restart_nb);
++
+ 	return 0;
+ 
+ err_sdhci_add:
