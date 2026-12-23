@@ -171,6 +171,15 @@ stop_udhcpc() {
 	done
 }
 
+sync_time() {
+	# The Ox64 has no battery-backed clock. Set the time once, quietly, in the
+	# background now that Wi-Fi has an IP address. Same flags as the old boot-time
+	# S48sntp script (step if off by more than 128 ms, otherwise slew).
+	command -v sntp >/dev/null 2>&1 || return 0
+	touch /tmp/kod 2>/dev/null
+	( sntp -Ss -M 128 -K /tmp/kod pool.ntp.org >/dev/null 2>&1 & )
+}
+
 sta_connect() {
 	# sta_connect <ssid> <password>
 	_ssid=$1
@@ -211,6 +220,7 @@ sta_connect() {
 	if udhcpc -i "$STA_IF" -n -t 5 -T 3 -p "$UDHCPC_PID" >/dev/null 2>&1; then
 		_ip=$(ifconfig "$STA_IF" 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p; s/.*inet \([0-9.]*\).*/\1/p' | head -n 1)
 		log "connected. $STA_IF address: ${_ip:-unknown}"
+		sync_time
 		return 0
 	fi
 	err "joined \"$_ssid\" but did not get an IP address (DHCP failed)."

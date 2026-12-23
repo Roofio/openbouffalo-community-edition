@@ -34,3 +34,15 @@ define BOUFFALO_XUANTIE_LIB64_SYMLINKS
 	done
 endef
 TOOLCHAIN_EXTERNAL_CUSTOM_PRE_INSTALL_STAGING_HOOKS += BOUFFALO_XUANTIE_LIB64_SYMLINKS
+
+################################################################################
+# Boot polish: no boot-time sntp step
+################################################################################
+
+# Buildroot's ntp package installs /etc/init.d/S48sntp, which runs before Wi-Fi
+# is up and prints "Starting sntp ... FAIL" on every boot. The sntp binary stays
+# installed; ox64-wifi runs a quiet one-shot sntp sync once Wi-Fi has an IP.
+define BOUFFALO_REMOVE_BOOT_SNTP
+	rm -f $(TARGET_DIR)/etc/init.d/S48sntp
+endef
+TARGET_FINALIZE_HOOKS += BOUFFALO_REMOVE_BOOT_SNTP
