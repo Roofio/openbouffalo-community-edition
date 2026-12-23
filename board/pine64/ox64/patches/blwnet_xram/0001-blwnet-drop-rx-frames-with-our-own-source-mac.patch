@@ -1,0 +1,45 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] blwnet: drop received frames whose source MAC is our own
+
+Some access points, such as phone hotspots, echo multicast and broadcast
+frames back to the station that sent them. blwnet_xram passed these
+echoed frames up to the network stack. When Linux receives its own IPv6
+Neighbor Advertisement this way, ndisc.c sees an NA for one of our own
+addresses that did not come from loopback, and prints
+
+  ICMPv6: NA: b4:c2:e0:ac:93:cb advertised our address ... on bleth0!
+
+on the console again and again.
+
+A real Ethernet device never receives a frame that it sent itself, so
+drop received Ethernet frames whose source address equals the receiving
+interface MAC address before handing them to eth_type_trans()/netif_rx(),
+and count them as rx_dropped. This also stops other self-echoes such as
+ARP or mDNS from reaching the stack.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/xram_msg_handlers.c	2023-11-28 04:41:30.000000000 -0500
++++ b/xram_msg_handlers.c	2026-12-23 12:15:17.773499826 -0500
+@@ -112,6 +112,21 @@
+             nd = dev->net[BL_AP_IFACE_IDX];
+             stats = &dev->stats[BL_AP_IFACE_IDX];
+         }
++        /*
++         * Some access points (for example phone hotspots) echo multicast and
++         * broadcast frames back to the station that sent them. Such a frame
++         * carries our own MAC address as its source. Passing it up makes Linux
++         * treat our own IPv6 Neighbor Advertisements as if another host sent
++         * them, which prints "ICMPv6: NA: ... advertised our address ... on
++         * bleth0!" on the console over and over. A real Ethernet device never
++         * receives a frame it sent itself, so drop these echoes here.
++         */
++        if (skb->len >= ETH_HLEN &&
++            ether_addr_equal(((const struct ethhdr *)skb->data)->h_source, nd->dev_addr)) {
++            stats->rx_dropped++;
++            dev_kfree_skb_any(skb);
++            return 0;
++        }
+         skb->dev = nd;
+         skb->protocol = eth_type_trans(skb, nd);
+         stats->rx_packets++;
