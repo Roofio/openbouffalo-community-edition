@@ -1,0 +1,20 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] mpy-cross: do not treat newer GCC warnings as errors
+
+mpy-cross is built with the host compiler. GCC 12 and later (for example
+GCC 13 on Ubuntu 24.04) warn about mp_stack_ctrl_init() storing the
+address of a local variable, and GCC 14 flags an enum/integer mismatch in
+mp_import_stat(). mpy-cross builds with -Werror, so the build fails.
+Keep -Werror but downgrade these warnings.
+
+--- a/mpy-cross/Makefile
++++ b/mpy-cross/Makefile
+@@ -17,7 +17,7 @@
+ INC += -I$(TOP)
+ 
+ # compiler settings
+-CWARN = -Wall -Werror
++CWARN = -Wall -Werror -Wno-error=dangling-pointer -Wno-error=enum-int-mismatch
+ CWARN += -Wextra -Wno-unused-parameter -Wpointer-arith
+ CFLAGS = $(INC) $(CWARN) -std=gnu99 $(CFLAGS_MOD) $(COPT) $(CFLAGS_EXTRA)
+ CFLAGS += -fdata-sections -ffunction-sections -fno-asynchronous-unwind-tables
