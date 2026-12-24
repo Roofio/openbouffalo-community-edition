@@ -1,0 +1,150 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] net: bl808: add EMAC Ethernet support for an external RMII PHY
+
+Port the OpenBouffalo Linux bl808/emac branch work to Linux 6.18:
+- ethoc: enable RMII mode (MODER bit 17), set TX end-of-frame bit,
+  reverse the interrupt mask bits (BL808 mask semantics), and lower
+  the MDIO clock target to 1 MHz
+- dts: add the EMAC node (opencores,ethoc at 0x20070000, MCU IRQ 24),
+  a 50 MHz enet clock, and the RMII pin group GPIO24-GPIO33
+- dts: ox64: enable the EMAC
+
+RMII pin group GPIO24-GPIO33 matches OpenBouffalo U-Boot emac_pins and
+the BL808 datasheet pin function 8 table.
+
+---
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -142,3 +142,8 @@
+ 	status = "okay";
+ };
+ */
++
++/* 10/100 Ethernet MAC with an external RMII PHY (e.g. LAN8720) */
++&enet0 {
++	status = "okay";
++};
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -52,6 +52,13 @@
+ 		#clock-cells = <0>;
+ 	};
+ 
++	enet: enet-clk {
++		compatible = "fixed-clock";
++		clock-frequency = <50000000>;
++		clock-output-names = "enet";
++		#clock-cells = <0>;
++	};
++
+ 	soc {
+ 		compatible = "simple-bus";
+ 		ranges;
+@@ -81,6 +88,14 @@
+ 				pins = "GPIO0", "GPIO1", "GPIO2", "GPIO3", "GPIO4", "GPIO5";
+ 				function = "sdh";
+ 			};
++
++			/* RMII: REF_CLK, TXD0, TXD1, RXD0, RXD1, RXERR, TX_EN, RX_DV, MDC, MDIO */
++			emac_pins: emac-pins {
++				pins = "GPIO24", "GPIO25", "GPIO26", "GPIO27", "GPIO28",
++				       "GPIO29", "GPIO30", "GPIO31", "GPIO32", "GPIO33";
++				function = "emac";
++				input-enable;
++			};
+ 		};
+ 
+ 		seceng: seceng@0x20004000 {
+@@ -174,6 +189,16 @@
+ 		};
+ 		*/
+ 
++		enet0: emac@20070000 {
++			compatible = "opencores,ethoc";
++			reg = <0x20070000 0x1000>;
++			interrupts-extended = <&m0ic 24>;
++			clocks = <&enet>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&emac_pins>;
++			status = "disabled";
++		};
++
+ 		m0ic: mcu-interrupt-controller@20000050 {
+ 			compatible = "bflb,bl808-mcu-irq";
+ 			reg = <0x20000050 0x18>;
+diff --git a/drivers/net/ethernet/ethoc.c b/drivers/net/ethernet/ethoc.c
+--- a/drivers/net/ethernet/ethoc.c
++++ b/drivers/net/ethernet/ethoc.c
+@@ -70,6 +70,7 @@
+ #define	MODER_HUGE	(1 << 14) /* huge packets enable */
+ #define	MODER_PAD	(1 << 15) /* padding enabled */
+ #define	MODER_RSM	(1 << 16) /* receive small packets */
++#define	MODER_RMII	(1 << 17) /* RMII mode enable */
+ 
+ /* interrupt source and mask registers */
+ #define	INT_MASK_TXF	(1 << 0) /* transmit frame */
+@@ -138,6 +139,7 @@
+ #define	TX_BD_RETRY_MASK	(0x00f0)
+ #define	TX_BD_RETRY(x)		(((x) & 0x00f0) >>  4)
+ #define	TX_BD_UR		(1 <<  8) /* transmitter underrun */
++#define TX_BD_EOF               (1 << 10) /* End of Frame */
+ #define	TX_BD_CRC		(1 << 11) /* TX CRC enable */
+ #define	TX_BD_PAD		(1 << 12) /* pad enable for short packets */
+ #define	TX_BD_WRAP		(1 << 13)
+@@ -269,14 +271,14 @@
+ static inline void ethoc_enable_irq(struct ethoc *dev, u32 mask)
+ {
+ 	u32 imask = ethoc_read(dev, INT_MASK);
+-	imask |= mask;
++	imask &= ~mask;
+ 	ethoc_write(dev, INT_MASK, imask);
+ }
+ 
+ static inline void ethoc_disable_irq(struct ethoc *dev, u32 mask)
+ {
+ 	u32 imask = ethoc_read(dev, INT_MASK);
+-	imask &= ~mask;
++	imask |= mask;
+ 	ethoc_write(dev, INT_MASK, imask);
+ }
+ 
+@@ -355,7 +357,7 @@
+ 
+ 	/* enable FCS generation and automatic padding */
+ 	mode = ethoc_read(dev, MODER);
+-	mode |= MODER_CRC | MODER_PAD;
++	mode |= MODER_CRC | MODER_PAD | MODER_RMII;
+ 	ethoc_write(dev, MODER, mode);
+ 
+ 	/* set full-duplex mode */
+@@ -564,7 +566,7 @@
+ 	 */
+ 	mask = ethoc_read(priv, INT_MASK);
+ 	pending = ethoc_read(priv, INT_SOURCE);
+-	pending &= mask;
++	pending &= ~mask;
+ 
+ 	if (unlikely(pending == 0))
+ 		return IRQ_NONE;
+@@ -907,8 +909,8 @@
+ 	dest = priv->vma[entry];
+ 	memcpy_toio(dest, skb->data, skb->len);
+ 
+-	bd.stat &= ~(TX_BD_STATS | TX_BD_LEN_MASK);
+-	bd.stat |= TX_BD_LEN(skb->len);
++	bd.stat &= ~(TX_BD_STATS | TX_BD_EOF | TX_BD_LEN_MASK);
++	bd.stat |= TX_BD_LEN(skb->len)  | TX_BD_EOF;
+ 	ethoc_write_bd(priv, entry, &bd);
+ 
+ 	bd.stat |= TX_BD_READY;
+@@ -1181,7 +1183,7 @@
+ 		}
+ 	}
+ 	if (eth_clkfreq) {
+-		u32 clkdiv = MIIMODER_CLKDIV(eth_clkfreq / 2500000 + 1);
++		u32 clkdiv = MIIMODER_CLKDIV(eth_clkfreq / 1000000 + 1);
+ 
+ 		if (!clkdiv)
+ 			clkdiv = 2;
