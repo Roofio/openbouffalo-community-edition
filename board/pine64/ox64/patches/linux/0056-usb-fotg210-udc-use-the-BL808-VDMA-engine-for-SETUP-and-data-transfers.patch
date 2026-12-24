@@ -1,0 +1,193 @@
+From: Roofio <novaadage@gmail.com>
+Date: Thu, 24 Dec 2026 12:55:00 -0500
+Subject: [PATCH] usb: fotg210: udc: use the BL808 VDMA engine for SETUP and data transfers
+
+The Bouffalo Lab BL808 USB device controller is a FOTG210 derivative,
+but it replaces the classic FOTG210 DMA engine (DMA_CPS1/DMA_CPS2 at
+0x1c8/0x1cc) with its own "VDMA" engine at 0x300..0x330. The Bouffalo
+SDK enables VDMA (VDMA_CTRL bit 0) and uses it for every transfer,
+including reading the 8-byte SETUP packet out of the control FIFO.
+
+The mainline fotg210 UDC reads SETUP packets through CXPORT and moves
+EP0 and FIFO data with the classic DMA engine, and waits for
+DISGR2_DMA_CMPLT. On the Pine64 Ox64 the host therefore never got a
+valid reply to GET_DESCRIPTOR: Windows issued six USB bus resets and
+gave up with "Device Descriptor Request Failed".
+
+For "bflb,bl808-usb", enable VDMA at init, read SETUP packets with a
+VDMA control-FIFO read into a small kmalloc buffer, and program VDMA
+instead of the classic DMA engine for EP0 and FIFO transfers, waiting
+for the VDMA start bit to clear (aborting on a USB bus reset, with a
+timeout so a stuck transfer cannot hang the interrupt handler).
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/fotg210-udc.h
++++ b/drivers/usb/fotg210/fotg210-udc.h
+@@ -239,6 +239,7 @@
+ 	struct device			*dev;
+ 	struct fotg210			*fotg;
+ 	bool				bl808;		/* Bouffalo Lab BL808 integration */
++	u8				*setup_buf;	/* BL808: DMA buffer for SETUP packets */
+ 	struct usb_phy			*phy;
+ 	struct usb_gadget		gadget;
+ 	struct usb_gadget_driver	*driver;
+--- a/drivers/usb/fotg210/fotg210-udc.c
++++ b/drivers/usb/fotg210/fotg210-udc.c
+@@ -275,12 +275,80 @@
+ 	kfree(req);
+ }
+ 
++/* Bouffalo Lab BL808 "VDMA" engine (replaces the classic FOTG210 DMA) */
++#define BL808_VDMA_CXFPS1	0x300	/* + fifo * 8 for FIFO 0..3 */
++#define BL808_VDMA_START	BIT(0)
++#define BL808_VDMA_TYPE_WRITE	BIT(1)
++#define BL808_VDMA_IO		BIT(2)
++#define BL808_VDMA_LEN_SHIFT	8
++#define BL808_VDMA_LEN_MASK	(0x1ffff << BL808_VDMA_LEN_SHIFT)
++#define BL808_VDMA_CTRL		0x330
++#define BL808_VDMA_EN		BIT(0)
++#define BL808_DEV_ISG3		0x328	/* VDMA completion/error status, W1C */
++
++static u32 bl808_vdma_ps1(struct fotg210_ep *ep)
++{
++	if (!ep->epnum)
++		return BL808_VDMA_CXFPS1;
++	return BL808_VDMA_CXFPS1 + 8 * ep->epnum;	/* FIFO = epnum - 1 */
++}
++
++/*
++ * Bouffalo SDK: TYPE=1 when writing memory -> FIFO (device IN, dir_in),
++ * TYPE=0 when reading FIFO -> memory (device OUT).
++ */
++static void bl808_vdma_start(struct fotg210_ep *ep, dma_addr_t d, u32 len,
++			     bool mem_to_fifo)
++{
++	struct fotg210_udc *fotg210 = ep->fotg210;
++	u32 ps1 = bl808_vdma_ps1(ep);
++	u32 value;
++
++	value = ioread32(fotg210->reg + ps1);
++	value &= ~(BL808_VDMA_LEN_MASK | BL808_VDMA_IO | BL808_VDMA_TYPE_WRITE);
++	if (mem_to_fifo)
++		value |= BL808_VDMA_TYPE_WRITE;
++	value |= (len << BL808_VDMA_LEN_SHIFT) & BL808_VDMA_LEN_MASK;
++	iowrite32(value, fotg210->reg + ps1);
++
++	iowrite32(lower_32_bits(d), fotg210->reg + ps1 + 4);
++
++	value = ioread32(fotg210->reg + ps1);
++	value |= BL808_VDMA_START;
++	iowrite32(value, fotg210->reg + ps1);
++}
++
++static void bl808_vdma_wait(struct fotg210_ep *ep)
++{
++	struct fotg210_udc *fotg210 = ep->fotg210;
++	u32 ps1 = bl808_vdma_ps1(ep);
++	unsigned int timeout = 100000;	/* ~100 ms */
++	u32 done_bit = BIT(ep->epnum ? ep->epnum - 1 : 0);
++
++	while (ioread32(fotg210->reg + ps1) & BL808_VDMA_START) {
++		if (ioread32(fotg210->reg + FOTG210_DISGR2) & DISGR2_USBRST_INT)
++			return;	/* bus reset: abandon this transfer */
++		if (!--timeout) {
++			pr_err("fotg210: VDMA timeout on ep%u\n", ep->epnum);
++			return;
++		}
++		udelay(1);
++	}
++	/* clear VDMA completion status (write-1-to-clear) */
++	iowrite32(done_bit, fotg210->reg + BL808_DEV_ISG3);
++}
++
+ static void fotg210_enable_dma(struct fotg210_ep *ep,
+ 			      dma_addr_t d, u32 len)
+ {
+ 	u32 value;
+ 	struct fotg210_udc *fotg210 = ep->fotg210;
+ 
++	if (fotg210->bl808) {
++		bl808_vdma_start(ep, d, len, ep->dir_in);
++		return;
++	}
++
+ 	/* set transfer length and direction */
+ 	value = ioread32(fotg210->reg + FOTG210_DMACPSR1);
+ 	value &= ~(DMACPSR1_DMA_LEN(0xFFFF) | DMACPSR1_DMA_TYPE(1));
+@@ -311,6 +379,8 @@
+ 
+ static void fotg210_disable_dma(struct fotg210_ep *ep)
+ {
++	if (ep->fotg210->bl808)
++		return;
+ 	iowrite32(DMATFNR_DISDMA, ep->fotg210->reg + FOTG210_DMATFNR);
+ }
+ 
+@@ -318,6 +388,11 @@
+ {
+ 	u32 value;
+ 
++	if (ep->fotg210->bl808) {
++		bl808_vdma_wait(ep);
++		return;
++	}
++
+ 	do {
+ 		value = ioread32(ep->fotg210->reg + FOTG210_DISGR2);
+ 		if ((value & DISGR2_USBRST_INT) ||
+@@ -602,6 +677,26 @@
+ 	u32 data;
+ 	u32 length = 8;
+ 
++	/*
++	 * The BL808 reads the SETUP packet out of the control FIFO with its
++	 * VDMA engine (as the Bouffalo SDK does), not through CXPORT.
++	 */
++	if (fotg210->bl808 && fotg210->setup_buf) {
++		struct device *dev = &fotg210->gadget.dev;
++		dma_addr_t d = dma_map_single(dev, fotg210->setup_buf, 8,
++					     DMA_FROM_DEVICE);
++
++		if (dma_mapping_error(dev, d)) {
++			pr_err("fotg210: SETUP DMA mapping error\n");
++			return;
++		}
++		bl808_vdma_start(fotg210->ep[0], d, 8, false);
++		bl808_vdma_wait(fotg210->ep[0]);
++		dma_unmap_single(dev, d, 8, DMA_FROM_DEVICE);
++		memcpy(buffer, fotg210->setup_buf, 8);
++		return;
++	}
++
+ 	iowrite32(DMATFNR_ACC_CXF, fotg210->reg + FOTG210_DMATFNR);
+ 
+ 	for (i = (length >> 2); i > 0; i--) {
+@@ -1127,6 +1222,13 @@
+ 	value |= DMISGR0_MCX_COMEND;
+ 	iowrite32(value, fotg210->reg + FOTG210_DMISGR0);
+ 
++	/* BL808: enable the VDMA engine used for SETUP and data transfers */
++	if (fotg210->bl808) {
++		value = ioread32(fotg210->reg + BL808_VDMA_CTRL);
++		value |= BL808_VDMA_EN;
++		iowrite32(value, fotg210->reg + BL808_VDMA_CTRL);
++	}
++
+ 	/* BL808: clear any stale pending interrupt status (write-1-to-clear) */
+ 	if (fotg210->bl808) {
+ 		iowrite32(~(u32)0, fotg210->reg + FOTG210_DISGR0);
+@@ -1267,6 +1369,13 @@
+ 	fotg210->dev = dev;
+ 	fotg210->fotg = fotg;
+ 	fotg210->bl808 = of_device_is_compatible(dev->of_node, "bflb,bl808-usb");
++	if (fotg210->bl808) {
++		fotg210->setup_buf = kmalloc(8, GFP_KERNEL);
++		if (!fotg210->setup_buf) {
++			kfree(fotg210);
++			return -ENOMEM;
++		}
++	}
+ 
+ 	fotg210->phy = devm_usb_get_phy_by_phandle(dev, "usb-phy", 0);
+ 	if (IS_ERR(fotg210->phy)) {

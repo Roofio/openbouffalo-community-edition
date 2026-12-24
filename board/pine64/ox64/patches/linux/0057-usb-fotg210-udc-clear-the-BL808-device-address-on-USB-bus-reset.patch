@@ -1,0 +1,96 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] usb: fotg210: udc: clear the BL808 device address on USB bus reset
+
+The Bouffalo Lab BL808 USB device controller keeps the device address
+programmed in DEV_ADR (0x104) across a USB bus reset. The Bouffalo SDK
+device stack therefore sets the address back to 0 in its bus reset
+handler (usbd_event_reset_handler() -> usbd_set_address(busid, 0)).
+
+The mainline fotg210 UDC relies on the hardware clearing the address.
+On the Pine64 Ox64, once the host had assigned an address, every later
+bus reset left that address in place: a live register dump showed
+DEV_ADR = 0x49 after enumeration failed. The device then ignored the
+host's requests sent to address 0, so the host reset the bus again and
+finally gave up and suspended the port.
+
+For "bflb,bl808-usb", clear the address and DAR_AFT_CONF bits on bus
+reset, and replace (rather than OR in) the address bits on
+SET_ADDRESS.
+
+Also contains temporary, rate-limited debug prints (SETUP bytes,
+SET_ADDRESS, registers at bus reset) to verify on hardware; these are
+removed before the pull request is marked ready.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/fotg210-udc.c	2026-12-24 13:10:38.192781687 -0500
++++ b/drivers/usb/fotg210/fotg210-udc.c	2026-12-24 13:10:52.217153970 -0500
+@@ -694,6 +694,18 @@
+ 		bl808_vdma_wait(fotg210->ep[0]);
+ 		dma_unmap_single(dev, d, 8, DMA_FROM_DEVICE);
+ 		memcpy(buffer, fotg210->setup_buf, 8);
++		/* dbg: remove before merge */
++		{
++			static unsigned int dbg_setup_cnt;
++
++			if (dbg_setup_cnt < 12) {
++				dbg_setup_cnt++;
++				pr_info("fotg210 dbg setup %02x %02x %02x %02x %02x %02x %02x %02x DAR=%08x\n",
++					buffer[0], buffer[1], buffer[2], buffer[3],
++					buffer[4], buffer[5], buffer[6], buffer[7],
++					ioread32(fotg210->reg + FOTG210_DAR));
++			}
++		}
+ 		return;
+ 	}
+ 
+@@ -743,8 +755,13 @@
+ {
+ 	u32 value = ioread32(fotg210->reg + FOTG210_DAR);
+ 
++	if (fotg210->bl808)
++		value &= ~0x7f;
+ 	value |= (addr & 0x7F);
+ 	iowrite32(value, fotg210->reg + FOTG210_DAR);
++	if (fotg210->bl808)	/* dbg: remove before merge */
++		pr_info("fotg210 dbg set_address %u DAR=%08x\n", addr,
++			ioread32(fotg210->reg + FOTG210_DAR));
+ }
+ 
+ static void fotg210_set_cxstall(struct fotg210_udc *fotg210)
+@@ -1013,6 +1030,7 @@
+ 	struct fotg210_udc *fotg210 = _fotg210;
+ 	u32 int_grp = ioread32(fotg210->reg + FOTG210_DIGR);
+ 	u32 int_msk = ioread32(fotg210->reg + FOTG210_DMIGR);
++	u32 value;
+ 
+ 	int_grp &= ~int_msk;
+ 
+@@ -1026,6 +1044,27 @@
+ 		int_grp2 &= ~int_msk2;
+ 
+ 		if (int_grp2 & DISGR2_USBRST_INT) {
++			if (fotg210->bl808) {
++				/*
++				 * The BL808 does not clear the device address
++				 * and configured bit on a USB bus reset (the
++				 * Bouffalo SDK stack sets the address back to
++				 * 0 in its reset handler). Without this the
++				 * device keeps answering only at the address
++				 * assigned before the reset, and the host's
++				 * requests to address 0 go unanswered.
++				 */
++				value = ioread32(fotg210->reg + FOTG210_DAR);
++				/* dbg: remove before merge */
++				pr_info("fotg210 dbg reset: DAR=%08x DMCR=%08x CXFE=%08x VDMA=%08x/%08x\n",
++					value,
++					ioread32(fotg210->reg + FOTG210_DMCR),
++					ioread32(fotg210->reg + FOTG210_DCFESR),
++					ioread32(fotg210->reg + BL808_VDMA_CXFPS1),
++					ioread32(fotg210->reg + BL808_VDMA_CXFPS1 + 4));
++				value &= ~(0x7f | DAR_AFT_CONF);
++				iowrite32(value, fotg210->reg + FOTG210_DAR);
++			}
+ 			if (fotg210->driver)
+ 				usb_gadget_udc_reset(&fotg210->gadget,
+ 						     fotg210->driver);

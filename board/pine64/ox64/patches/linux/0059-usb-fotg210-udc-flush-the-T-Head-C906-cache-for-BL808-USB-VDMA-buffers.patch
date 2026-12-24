@@ -1,0 +1,156 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] usb: fotg210: udc: flush the T-Head C906 cache for BL808 USB VDMA buffers
+
+The BL808 D0 core is a T-Head C906. It does not implement the standard
+Zicbom cache-block instructions: the boot log reports "riscv: base ISA
+extensions acdfim". On a dma-noncoherent RISC-V kernel the fallback
+path of arch_sync_dma_for_device()/arch_sync_dma_for_cpu() is then five
+NOPs, unless the T-Head CMO errata registered its cache ops. The kernel
+Image confirms the fallback is NOPs.
+
+If that happens, dma_map_single() does not write back dirty cache
+lines. The USB VDMA engine then reads stale data from PSRAM, and the
+host receives a corrupted device descriptor. With CX_DONE set after the
+EP0 IN data was loaded, Windows reported "Unknown USB Device (Invalid
+Device Descriptor)", even though the descriptor bytes in memory were
+correct (12 01 00 02 02 00 00 40).
+
+SETUP reads still worked because the SETUP buffer is only written by
+VDMA and read by the CPU, and the CPU had no dirty copy of it.
+
+For "bflb,bl808-usb", do the cache maintenance for VDMA buffers with
+the T-Head physical-address cache instructions directly:
+- clean before memory-to-FIFO transfers,
+- clean+invalidate before FIFO-to-memory transfers,
+- invalidate after FIFO-to-memory transfers.
+
+Also restore setting CX_DONE when an EP0 IN data request completes,
+which 0058 had skipped. Without it the control transfer never finished:
+every GET_DESCRIPTOR waited for the host's 5-second timeout.
+
+Keeps the temporary debug prints and adds the control FIFO status after
+each of the first EP0 VDMA transfers. All of these are removed before
+the pull request is marked ready.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/fotg210-udc.c	2026-12-24 14:08:10.701846741 -0500
++++ b/drivers/usb/fotg210/fotg210-udc.c	2026-12-24 14:09:48.864473679 -0500
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <asm/page.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/err.h>
+ #include <linux/interrupt.h>
+@@ -98,14 +99,6 @@
+ 	if (ep->epnum) {
+ 		if (list_empty(&ep->queue))
+ 			fotg210_disable_fifo_int(ep);
+-	} else if (ep->fotg210->bl808 && ep->dir_in && req->req.length) {
+-		/*
+-		 * BL808: CX_DONE ends the whole control transfer. The IN
+-		 * data has only been loaded into the control FIFO here; the
+-		 * host has not read it yet. fotg210_ep0in() sets CX_DONE
+-		 * when CX_IN_INT arrives with nothing left to send, i.e.
+-		 * after the host has taken the data (status stage).
+-		 */
+ 	} else {
+ 		fotg210_set_cxdone(ep->fotg210);
+ 	}
+@@ -346,6 +339,53 @@
+ 	iowrite32(done_bit, fotg210->reg + BL808_DEV_ISG3);
+ }
+ 
++/*
++ * BL808 / T-Head C906 cache maintenance.
++ *
++ * The C906 does not implement the standard Zicbom CBO instructions, and the
++ * kernel only falls back to the T-Head cache instructions when the T-Head
++ * errata are detected at runtime. arch_sync_dma_*() therefore may be a NOP
++ * (five NOPs in the fallback path), in which case dma_map_single() does not
++ * write back dirty cache lines and VDMA reads stale data from PSRAM.
++ *
++ * Use the T-Head physical-address cache instructions directly (same encodings
++ * as arch/riscv/errata/thead/errata.c). They are harmless if the kernel
++ * already did the maintenance.
++ */
++#define BL808_THEAD_DCACHE_IPA	".long 0x02a5000b"	/* invalidate pa in a0 */
++#define BL808_THEAD_DCACHE_CPA	".long 0x0295000b"	/* clean pa in a0 */
++#define BL808_THEAD_DCACHE_CIPA	".long 0x02b5000b"	/* clean+invalidate pa */
++#define BL808_THEAD_SYNC_S	".long 0x0190000b"
++
++static void bl808_dcache_op(phys_addr_t pa, size_t size, bool to_device)
++{
++	unsigned long start = pa & ~63UL;
++	unsigned long end = pa + size;
++	unsigned long a;
++
++	for (a = start; a < end; a += 64) {
++		if (to_device)
++			asm volatile("mv a0, %0\n\t" BL808_THEAD_DCACHE_CPA
++				     : : "r"(a) : "a0", "memory");
++		else
++			asm volatile("mv a0, %0\n\t" BL808_THEAD_DCACHE_CIPA
++				     : : "r"(a) : "a0", "memory");
++	}
++	asm volatile(BL808_THEAD_SYNC_S : : : "memory");
++}
++
++static void bl808_dcache_inv(phys_addr_t pa, size_t size)
++{
++	unsigned long start = pa & ~63UL;
++	unsigned long end = pa + size;
++	unsigned long a;
++
++	for (a = start; a < end; a += 64)
++		asm volatile("mv a0, %0\n\t" BL808_THEAD_DCACHE_IPA
++			     : : "r"(a) : "a0", "memory");
++	asm volatile(BL808_THEAD_SYNC_S : : : "memory");
++}
++
+ static void fotg210_enable_dma(struct fotg210_ep *ep,
+ 			      dma_addr_t d, u32 len)
+ {
+@@ -481,11 +521,29 @@
+ 		return;
+ 	}
+ 
++	if (ep->fotg210->bl808)
++		bl808_dcache_op(d, length, ep->dir_in);
++
+ 	fotg210_enable_dma(ep, d, length);
+ 
+ 	/* check if dma is done */
+ 	fotg210_wait_dma_done(ep);
+ 
++	if (ep->fotg210->bl808 && !ep->dir_in)
++		bl808_dcache_inv(d, length);
++
++	if (ep->fotg210->bl808 && !ep->epnum) {	/* dbg: remove before merge */
++		static unsigned int dbg_cxfe_cnt;
++
++		if (dbg_cxfe_cnt < 6) {
++			dbg_cxfe_cnt++;
++			pr_info("fotg210 dbg ep0 after vdma CXFE=%08x VDMA=%08x DAR=%08x\n",
++				ioread32(ep->fotg210->reg + FOTG210_DCFESR),
++				ioread32(ep->fotg210->reg + BL808_VDMA_CXFPS1),
++				ioread32(ep->fotg210->reg + FOTG210_DAR));
++		}
++	}
++
+ 	fotg210_disable_dma(ep);
+ 
+ 	/* update actual transfer length */
+@@ -714,8 +772,10 @@
+ 			pr_err("fotg210: SETUP DMA mapping error\n");
+ 			return;
+ 		}
++		bl808_dcache_op(d, 8, false);
+ 		bl808_vdma_start(fotg210->ep[0], d, 8, false);
+ 		bl808_vdma_wait(fotg210->ep[0]);
++		bl808_dcache_inv(d, 8);
+ 		dma_unmap_single(dev, d, 8, DMA_FROM_DEVICE);
+ 		memcpy(buffer, fotg210->setup_buf, 8);
+ 		/* dbg: remove before merge */

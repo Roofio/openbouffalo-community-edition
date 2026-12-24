@@ -1,0 +1,92 @@
+From: Roofio <novaadage@gmail.com>
+Date: Thu, 24 Dec 2026 12:00:00 -0500
+Subject: [PATCH] usb: fotg210: udc: guard against interrupts before a gadget driver binds
+
+fotg210_udc_probe() connects the device to the host (clears
+PHY_TST.UNPLUG) and requests the IRQ before any gadget driver has
+bound. On the Bouffalo Lab BL808 (Pine64 Ox64) the host's USB bus
+reset then raises DISGR2_USBRST_INT while fotg210->driver is still
+NULL, and fotg210_irq() calls usb_gadget_udc_reset() with a NULL
+driver, crashing the kernel:
+
+  Unable to handle kernel NULL pointer dereference at virtual address 0000000000000040
+  epc : usb_gadget_udc_reset+0xa/0x22
+  ra : fotg210_irq+0x92/0x660
+
+Keep the controller in the unplugged state from probe until
+fotg210_udc_start() binds a gadget driver, and put it back into the
+unplugged state in fotg210_udc_stop(). Also guard the driver
+dereferences in fotg210_irq() (bus reset and SETUP packet) so an
+interrupt arriving while no gadget driver is bound is ignored safely.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/fotg210-udc.c
++++ b/drivers/usb/fotg210/fotg210-udc.c
+@@ -902,8 +902,9 @@
+ 		int_grp2 &= ~int_msk2;
+ 
+ 		if (int_grp2 & DISGR2_USBRST_INT) {
+-			usb_gadget_udc_reset(&fotg210->gadget,
+-					     fotg210->driver);
++			if (fotg210->driver)
++				usb_gadget_udc_reset(&fotg210->gadget,
++						     fotg210->driver);
+ 			fotg210_ack_int(fotg210, FOTG210_DISGR2, DISGR2_USBRST_INT);
+ 			pr_info("fotg210 udc reset\n");
+ 		}
+@@ -953,7 +954,7 @@
+ 		}
+ 
+ 		if (int_grp0 & DISGR0_CX_SETUP_INT) {
+-			if (fotg210_setup_packet(fotg210, &ctrl)) {
++			if (fotg210->driver && fotg210_setup_packet(fotg210, &ctrl)) {
+ 				spin_unlock(&fotg210->lock);
+ 				if (fotg210->driver->setup(&fotg210->gadget,
+ 							   &ctrl) < 0)
+@@ -999,11 +1000,14 @@
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void fotg210_disable_unplug(struct fotg210_udc *fotg210)
++static void fotg210_set_unplug(struct fotg210_udc *fotg210, bool unplug)
+ {
+ 	u32 reg = ioread32(fotg210->reg + FOTG210_PHYTMSR);
+ 
+-	reg &= ~PHYTMSR_UNPLUG;
++	if (unplug)
++		reg |= PHYTMSR_UNPLUG;
++	else
++		reg &= ~PHYTMSR_UNPLUG;
+ 	iowrite32(reg, fotg210->reg + FOTG210_PHYTMSR);
+ }
+ 
+@@ -1038,6 +1042,9 @@
+ 	value |= DMCR_GLINT_EN;
+ 	iowrite32(value, fotg210->reg + FOTG210_DMCR);
+ 
++	/* connect to the host only once a gadget driver is bound */
++	fotg210_set_unplug(fotg210, false);
++
+ 	return 0;
+ }
+ 
+@@ -1088,6 +1095,8 @@
+ 
+ 	spin_lock_irqsave(&fotg210->lock, flags);
+ 
++	/* disconnect from the host before dropping the gadget driver */
++	fotg210_set_unplug(fotg210, true);
+ 	fotg210_init(fotg210);
+ 	fotg210->driver = NULL;
+ 	fotg210->gadget.speed = USB_SPEED_UNKNOWN;
+@@ -1270,7 +1279,8 @@
+ 
+ 	fotg210_init(fotg210);
+ 
+-	fotg210_disable_unplug(fotg210);
++	/* Stay disconnected until a gadget driver binds (fotg210_udc_start) */
++	fotg210_set_unplug(fotg210, true);
+ 
+ 	ret = request_irq(irq, fotg210_irq, IRQF_SHARED,
+ 			  udc_name, fotg210);
