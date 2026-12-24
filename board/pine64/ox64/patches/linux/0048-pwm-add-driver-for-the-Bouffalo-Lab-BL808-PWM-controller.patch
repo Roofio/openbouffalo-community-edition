@@ -12,7 +12,7 @@ diff --git a/drivers/pwm/pwm-bl808.c b/drivers/pwm/pwm-bl808.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/pwm/pwm-bl808.c
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,384 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Bouffalo Lab BL808 PWM controller driver
@@ -176,24 +176,27 @@ new file mode 100644
 +
 +	if (!state->enabled || duty_is_zero(state) || duty_is_full(state)) {
 +		bool normal = state->polarity == PWM_POLARITY_NORMAL;
-+		bool high;
++		bool active = state->enabled && duty_is_full(state);
 +
 +		/*
 +		 * Constant level: disconnect the output from the counter and
-+		 * use the idle state. Measured on the Ox64: the pin drives the
-+		 * inverse of the idle bit, whatever the polarity bit says.
++		 * drive the idle state. Measured on the Ox64: with PPL = 1
++		 * (active high) PSI = 1 drives the pin high and PSI = 0 drives
++		 * it low; PPL = 0 inverts the output stage. So the polarity
++		 * bit is set here too, and PSI selects the logical level:
++		 * active (100 %) sets PSI, inactive (disabled or 0 %) clears it.
 +		 */
-+		if (!state->enabled || duty_is_zero(state))
-+			high = !normal;	/* inactive level */
-+		else
-+			high = normal;	/* 100 %: active level */
 +		bp->const_level[pwm->hwpwm] = state->enabled;
 +
 +		cfg1 &= ~BL808_PWM_CH_PEN(ch);
-+		if (high)
-+			cfg1 &= ~BL808_PWM_CH_PSI(ch);
++		if (normal)
++			cfg1 |= BL808_PWM_CH_PPL(ch);
 +		else
++			cfg1 &= ~BL808_PWM_CH_PPL(ch);
++		if (active)
 +			cfg1 |= BL808_PWM_CH_PSI(ch);
++		else
++			cfg1 &= ~BL808_PWM_CH_PSI(ch);
 +		writel(cfg1, grp + BL808_PWM_CONFIG1);
 +
 +		if (!state->enabled && !others && bl808_pwm_group_running(grp))
@@ -257,14 +260,14 @@ new file mode 100644
 +	writel(thre, grp + BL808_PWM_CH_THRE(ch));
 +
 +	/*
-+	 * Measured on the Ox64: with PPL = 1 the output was low for the active
-+	 * part of the period (0 % duty = pin high, 100 % duty = pin low).
-+	 * So normal (active high) polarity uses PPL = 0.
++	 * Measured on the Ox64: with PPL = 1 the output is high for the active
++	 * part of the period, so the average voltage rises with the duty
++	 * cycle. Normal (active high) polarity uses PPL = 1, inversed uses 0.
 +	 */
 +	if (state->polarity == PWM_POLARITY_NORMAL)
-+		cfg1 &= ~BL808_PWM_CH_PPL(ch);
-+	else
 +		cfg1 |= BL808_PWM_CH_PPL(ch);
++	else
++		cfg1 &= ~BL808_PWM_CH_PPL(ch);
 +	cfg1 |= BL808_PWM_CH_PEN(ch);
 +	writel(cfg1, grp + BL808_PWM_CONFIG1);
 +
@@ -297,14 +300,13 @@ new file mode 100644
 +
 +	state->period = bl808_pwm_counts_to_ns(period, gclk);
 +	state->duty_cycle = bl808_pwm_counts_to_ns(duty, gclk);
-+	/* See bl808_pwm_apply(): normal polarity uses PPL = 0 */
-+	state->polarity = (cfg1 & BL808_PWM_CH_PPL(ch)) ? PWM_POLARITY_INVERSED :
-+							 PWM_POLARITY_NORMAL;
++	/* See bl808_pwm_apply(): normal polarity uses PPL = 1 */
++	state->polarity = (cfg1 & BL808_PWM_CH_PPL(ch)) ? PWM_POLARITY_NORMAL :
++							 PWM_POLARITY_INVERSED;
 +	state->enabled = bp->enabled[pwm->hwpwm];
 +	if (bp->const_level[pwm->hwpwm])
-+		state->duty_cycle = (cfg1 & BL808_PWM_CH_PSI(pwm->hwpwm % BL808_PWM_CHANS_PER_GROUP)) ?
-+			(state->polarity == PWM_POLARITY_NORMAL ? 0 : state->period) :
-+			(state->polarity == PWM_POLARITY_NORMAL ? state->period : 0);
++		/* PSI = 1 is the active level, PSI = 0 the inactive level */
++		state->duty_cycle = (cfg1 & BL808_PWM_CH_PSI(ch)) ? state->period : 0;
 +
 +	mutex_unlock(&bp->lock);
 +	return 0;
