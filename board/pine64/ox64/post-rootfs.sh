@@ -12,7 +12,8 @@ HOME_URL="https://github.com/Roofio/openbouffalo-community-edition"
 OSREL
 
 # Spawn a login shell on the USB gadget serial port (/dev/ttyGS0)
-if [ -f "$TARGET_DIR/etc/inittab" ] && ! grep -q "ttyGS0" "$TARGET_DIR/etc/inittab"; then
+if [ -f "$TARGET_DIR/etc/inittab" ]; then
+	sed -i "/ttyGS0/d" "$TARGET_DIR/etc/inittab"
 	echo "ttyGS0::respawn:/usr/sbin/ox64-usb-getty" >> "$TARGET_DIR/etc/inittab"
 fi
 
