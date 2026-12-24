@@ -2,7 +2,7 @@ From: Roofio <novaadage@gmail.com>
 Subject: [PATCH] riscv: dts: bouffalolab: add PWM and GPADC, enable them on the Ox64
 
 Adds the PWM and GPADC nodes to bl808.dtsi and enables them on the Ox64.
-PWM0 channels 0-3 are routed to GPIO20-GPIO23, and the ADC pins GPIO19,
+PWM0 channels 0-3 are routed to GPIO20-GPIO23, and the ADC pins
 GPIO11 and GPIO18 are switched to the analog function.
 
 ---
@@ -46,16 +46,16 @@ diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/
 +		bias-disable;
 +	};
 +
-+	/* ADC channels 10, 3 and 9 on GPIO19, GPIO11 and GPIO18 */
++	/* ADC channels 3 and 9 on GPIO11 and GPIO18 */
 +	gpadc_pins: gpadc-pins {
-+		pins = "GPIO19", "GPIO11", "GPIO18";
++		pins = "GPIO11", "GPIO18";
 +		function = "analog";
 +		bias-disable;
 +	};
  };
  
  &i2c_clk {
-@@ -142,3 +156,23 @@
+@@ -142,3 +156,24 @@
  	status = "okay";
  };
  */
@@ -71,8 +71,9 @@ diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/
 +};
 +
 +/*
-+ * Ox64 40-pin header: GPIO19 = Pin 3 (ADC channel 10), GPIO11 = Pin 29
-+ * (ADC channel 3), GPIO18 = Pin 34 (ADC channel 9).
++ * Ox64 40-pin header: GPIO11 = Pin 29 (ADC channel 3), GPIO18 = Pin 34
++ * (ADC channel 9). GPIO19 is not used: on the Ox64 it is the microSD
++ * card detect line, and header Pin 3 is GND.
 + */
 +&gpadc {
 +	pinctrl-names = "default";
