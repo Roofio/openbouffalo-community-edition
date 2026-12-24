@@ -1,0 +1,57 @@
+From: Roofio <novaadage@gmail.com>
+Date: Thu, 24 Dec 2026 12:20:00 -0500
+Subject: [PATCH] usb: fotg210: udc: implement the pullup gadget operation
+
+Since Linux 6.x the UDC core connects a gadget through
+usb_gadget_connect_locked(), which returns -EOPNOTSUPP when the UDC
+driver has no .pullup operation. Binding g_serial to fotg210 therefore
+failed on the Pine64 Ox64:
+
+  udc 20072000.usb: failed to start g_serial: -95
+  g_serial gadget.0: probe with driver g_serial failed with error -95
+
+Implement .pullup by clearing or setting PHY_TST.UNPLUG, and stop
+connecting to the host directly in fotg210_udc_start() so the core
+controls the connection.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/fotg210-udc.c
++++ b/drivers/usb/fotg210/fotg210-udc.c
+@@ -1074,8 +1074,11 @@
+ 	value |= DMCR_GLINT_EN;
+ 	iowrite32(value, fotg210->reg + FOTG210_DMCR);
+ 
+-	/* connect to the host only once a gadget driver is bound */
+-	fotg210_set_unplug(fotg210, false);
++	/*
++	 * Leave the device unplugged here: the UDC core calls
++	 * fotg210_udc_pullup() to connect once the gadget driver is ready,
++	 * and refuses to bind a driver whose UDC has no .pullup op.
++	 */
+ 
+ 	return 0;
+ }
+@@ -1169,9 +1172,22 @@
+ 	return 0;
+ }
+ 
++static int fotg210_udc_pullup(struct usb_gadget *g, int is_on)
++{
++	struct fotg210_udc *fotg210 = gadget_to_fotg210(g);
++	unsigned long flags;
++
++	spin_lock_irqsave(&fotg210->lock, flags);
++	fotg210_set_unplug(fotg210, !is_on);
++	spin_unlock_irqrestore(&fotg210->lock, flags);
++
++	return 0;
++}
++
+ static const struct usb_gadget_ops fotg210_gadget_ops = {
+ 	.udc_start		= fotg210_udc_start,
+ 	.udc_stop		= fotg210_udc_stop,
++	.pullup			= fotg210_udc_pullup,
+ 	.vbus_session		= fotg210_vbus_session,
+ };
+ 
