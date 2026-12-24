@@ -10,7 +10,7 @@ diff --git a/drivers/iio/adc/bl808-gpadc.c b/drivers/iio/adc/bl808-gpadc.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/iio/adc/bl808-gpadc.c
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,338 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Bouffalo Lab BL808 general purpose ADC (GPADC) IIO driver
@@ -33,6 +33,7 @@ new file mode 100644
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
++#include <linux/ioport.h>
 +#include <linux/platform_device.h>
 +
 +#include <linux/iio/iio.h>
@@ -265,6 +266,22 @@ new file mode 100644
 +	BL808_GPADC_CHAN(11),
 +};
 +
++/*
++ * Map a named register range without request_mem_region(). The GLB range is
++ * shared with other devices that already own parts of it.
++ */
++static void __iomem *bl808_gpadc_map(struct platform_device *pdev, const char *name)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return IOMEM_ERR_PTR(-EINVAL);
++
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
++	       IOMEM_ERR_PTR(-ENOMEM);
++}
++
 +static int bl808_gpadc_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
@@ -278,21 +295,26 @@ new file mode 100644
 +
 +	adc = iio_priv(indio_dev);
 +
-+	adc->gpip = devm_platform_ioremap_resource_byname(pdev, "gpip");
++	adc->gpip = bl808_gpadc_map(pdev, "gpip");
 +	if (IS_ERR(adc->gpip))
-+		return PTR_ERR(adc->gpip);
++		return dev_err_probe(dev, PTR_ERR(adc->gpip), "failed to map GPIP\n");
 +
-+	adc->aon = devm_platform_ioremap_resource_byname(pdev, "aon");
++	adc->aon = bl808_gpadc_map(pdev, "aon");
 +	if (IS_ERR(adc->aon))
-+		return PTR_ERR(adc->aon);
++		return dev_err_probe(dev, PTR_ERR(adc->aon), "failed to map AON\n");
 +
-+	adc->glb = devm_platform_ioremap_resource_byname(pdev, "glb");
++	/*
++	 * The GLB range overlaps the pinctrl, syscon and interrupt controller
++	 * regions, so it cannot be requested exclusively. Map it without
++	 * reserving it, like the PWM driver does.
++	 */
++	adc->glb = bl808_gpadc_map(pdev, "glb");
 +	if (IS_ERR(adc->glb))
-+		return PTR_ERR(adc->glb);
++		return dev_err_probe(dev, PTR_ERR(adc->glb), "failed to map GLB\n");
 +
 +	ret = devm_mutex_init(dev, &adc->lock);
 +	if (ret)
-+		return ret;
++		return dev_err_probe(dev, ret, "failed to init lock\n");
 +
 +	bl808_gpadc_hw_init(adc);
 +
@@ -302,7 +324,12 @@ new file mode 100644
 +	indio_dev->channels = bl808_gpadc_channels;
 +	indio_dev->num_channels = ARRAY_SIZE(bl808_gpadc_channels);
 +
-+	return devm_iio_device_register(dev, indio_dev);
++	ret = devm_iio_device_register(dev, indio_dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register IIO device\n");
++
++	dev_info(dev, "BL808 GPADC ready, 12-bit, 3.2 V reference\n");
++	return 0;
 +}
 +
 +static const struct of_device_id bl808_gpadc_of_match[] = {
