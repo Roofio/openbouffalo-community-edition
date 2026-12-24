@@ -1,0 +1,91 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] usb: fotg210: udc: do not end BL808 control IN transfers before the host reads the data
+
+fotg210_done() sets CX_DONE when an EP0 request completes. For EP0 IN
+that happens as soon as the data has been loaded into the control FIFO,
+while the SETUP interrupt is still being handled and before the host
+has sent the IN token. On the Bouffalo Lab BL808, CX_DONE ends the
+whole control transfer, so the descriptor data was not delivered
+correctly: after the device address fix, Windows reported "Unknown USB
+Device (Invalid Device Descriptor)". The VDMA registers showed all 18
+bytes of the device descriptor had been moved into the FIFO, and the
+host still rejected it.
+
+The Bouffalo SDK never sets CX_DONE when it starts an EP0 IN data
+transfer. It sets CX_DONE only for the status stage. The mainline
+driver already does that too: fotg210_ep0in() sets CX_DONE when
+CX_IN_INT arrives and there is nothing left to send.
+
+For "bflb,bl808-usb", skip CX_DONE in fotg210_done() for EP0 IN
+requests with data, and leave it to fotg210_ep0in(). Zero-length
+status requests still set CX_DONE.
+
+Also, on a BL808 bus reset, abort a stuck control-FIFO VDMA transfer
+and clear the control FIFO, as the Bouffalo SDK does on reset. One
+test boot showed a CX VDMA write that never finished (START stuck,
+"VDMA timeout on ep0").
+
+Keeps the temporary debug prints and adds one for the first EP0
+transfers (direction, length, dir_in, speed, first 8 data bytes).
+All of these are removed before the pull request is marked ready.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/fotg210-udc.c	2026-12-24 13:43:35.734140348 -0500
++++ b/drivers/usb/fotg210/fotg210-udc.c	2026-12-24 13:43:44.210367408 -0500
+@@ -98,6 +98,14 @@
+ 	if (ep->epnum) {
+ 		if (list_empty(&ep->queue))
+ 			fotg210_disable_fifo_int(ep);
++	} else if (ep->fotg210->bl808 && ep->dir_in && req->req.length) {
++		/*
++		 * BL808: CX_DONE ends the whole control transfer. The IN
++		 * data has only been loaded into the control FIFO here; the
++		 * host has not read it yet. fotg210_ep0in() sets CX_DONE
++		 * when CX_IN_INT arrives with nothing left to send, i.e.
++		 * after the host has taken the data (status stage).
++		 */
+ 	} else {
+ 		fotg210_set_cxdone(ep->fotg210);
+ 	}
+@@ -449,6 +457,22 @@
+ 			length = req->req.length - req->req.actual;
+ 	}
+ 
++	if (ep->fotg210->bl808 && !ep->epnum) {	/* dbg: remove before merge */
++		static unsigned int dbg_ep0_cnt;
++
++		if (dbg_ep0_cnt < 6) {
++			dbg_ep0_cnt++;
++			pr_info("fotg210 dbg ep0 %s len=%u dir_in=%u speed=%d data=%02x %02x %02x %02x %02x %02x %02x %02x CXFE=%08x\n",
++				ep->dir_in ? "IN" : "OUT", length, ep->dir_in,
++				ep->fotg210->gadget.speed,
++				length > 0 ? buffer[0] : 0, length > 1 ? buffer[1] : 0,
++				length > 2 ? buffer[2] : 0, length > 3 ? buffer[3] : 0,
++				length > 4 ? buffer[4] : 0, length > 5 ? buffer[5] : 0,
++				length > 6 ? buffer[6] : 0, length > 7 ? buffer[7] : 0,
++				ioread32(ep->fotg210->reg + FOTG210_DCFESR));
++		}
++	}
++
+ 	d = dma_map_single(dev, buffer, length,
+ 			ep->dir_in ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+ 
+@@ -1064,6 +1088,17 @@
+ 					ioread32(fotg210->reg + BL808_VDMA_CXFPS1 + 4));
+ 				value &= ~(0x7f | DAR_AFT_CONF);
+ 				iowrite32(value, fotg210->reg + FOTG210_DAR);
++
++				/* abort a CX VDMA transfer stuck from before the reset */
++				value = ioread32(fotg210->reg + BL808_VDMA_CXFPS1);
++				if (value & BL808_VDMA_START)
++					iowrite32(value & ~BL808_VDMA_START,
++						  fotg210->reg + BL808_VDMA_CXFPS1);
++				/* clear the control FIFO (Bouffalo SDK does this on reset) */
++				value = ioread32(fotg210->reg + FOTG210_DCFESR);
++				value |= DCFESR_CX_CLR;
++				iowrite32(value, fotg210->reg + FOTG210_DCFESR);
++				iowrite32(~(u32)0, fotg210->reg + BL808_DEV_ISG3);
+ 			}
+ 			if (fotg210->driver)
+ 				usb_gadget_udc_reset(&fotg210->gadget,
