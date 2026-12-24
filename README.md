@@ -133,7 +133,7 @@ To scan for networks, run `blctl wifi_scan`, **wait a few seconds** (the scan ru
 
 ## Build Your Own Image (Linux & Windows WSL2)
 
-> **Important:** Buildroot **must** be pinned to **`2022.11.1`** (latest Buildroot `master` will not build this overlay). On Windows, build inside WSL2 (e.g., `Ubuntu-24.04`) on the Linux filesystem (`~/...`), not `/mnt/c/`.
+> **Important:** Buildroot **must** be pinned to the **`2025.02.21`** LTS release (latest Buildroot `master` will not build this overlay). On Windows, build inside WSL2 (e.g., `Ubuntu-24.04`) on the Linux filesystem (`~/...`), not `/mnt/c/`.
 
 1. **Windows only:** install WSL2 with Ubuntu 24.04 (from PowerShell: `wsl --install -d Ubuntu-24.04`), then open the Ubuntu terminal.
 2. Install the build dependencies:
@@ -143,11 +143,11 @@ sudo apt update
 sudo apt install -y build-essential git wget cpio unzip rsync bc file python3
 ```
 
-3. Clone Buildroot `2022.11.1` and this repository, then build:
+3. Clone Buildroot `2025.02.21` and this repository, then build:
 
 ```bash
 mkdir -p ~/ox64 && cd ~/ox64
-git clone -b 2022.11.1 --depth 1 https://github.com/buildroot/buildroot.git
+git clone -b 2025.02.21 --depth 1 https://github.com/buildroot/buildroot.git
 git clone https://github.com/Roofio/openbouffalo-community-edition.git
 export BR_BOUFFALO_OVERLAY_PATH=$(pwd)/openbouffalo-community-edition
 cd buildroot
