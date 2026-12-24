@@ -6,6 +6,7 @@ GCC 13 on Ubuntu 24.04) warn about mp_stack_ctrl_init() storing the
 address of a local variable, and GCC 14 flags an enum/integer mismatch in
 mp_import_stat(). mpy-cross builds with -Werror, so the build fails.
 Keep -Werror but downgrade these warnings.
+Refreshed for MicroPython 1.22.2, which changed the following CFLAGS line.
 
 --- a/mpy-cross/Makefile
 +++ b/mpy-cross/Makefile
@@ -16,5 +17,5 @@ Keep -Werror but downgrade these warnings.
 -CWARN = -Wall -Werror
 +CWARN = -Wall -Werror -Wno-error=dangling-pointer -Wno-error=enum-int-mismatch
  CWARN += -Wextra -Wno-unused-parameter -Wpointer-arith
- CFLAGS = $(INC) $(CWARN) -std=gnu99 $(CFLAGS_MOD) $(COPT) $(CFLAGS_EXTRA)
+ CFLAGS += $(INC) $(CWARN) -std=gnu99 $(COPT) $(CFLAGS_EXTRA)
  CFLAGS += -fdata-sections -ffunction-sections -fno-asynchronous-unwind-tables
