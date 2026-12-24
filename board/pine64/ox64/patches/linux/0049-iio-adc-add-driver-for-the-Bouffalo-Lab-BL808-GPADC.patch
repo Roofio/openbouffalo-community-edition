@@ -1,0 +1,386 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] iio: adc: add driver for the Bouffalo Lab BL808 GPADC
+
+Single-shot 12-bit reads of the external GPADC channels through the IIO
+sysfs interface (in_voltageN_raw and in_voltage_scale). The GPADC is set
+up for single-ended inputs with the internal 3.2 V reference.
+
+---
+diff --git a/drivers/iio/adc/bl808-gpadc.c b/drivers/iio/adc/bl808-gpadc.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/iio/adc/bl808-gpadc.c
+@@ -0,0 +1,338 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 general purpose ADC (GPADC) IIO driver
++ *
++ * Single-shot reads of the external ADC channels. The GPADC is controlled
++ * from the AON (hibernate) register block, and its conversion results land in
++ * a FIFO in the GPIP block. The hardware has no real single conversion mode,
++ * so a read starts continuous conversion, waits for a result of the requested
++ * channel, and stops conversion again.
++ *
++ * Register layout and result format follow Bouffalo's BL808 SDK
++ * (bl808_driver: bl808_adc.c, gpip_reg.h, aon_reg.h).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/ioport.h>
++#include <linux/platform_device.h>
++
++#include <linux/iio/iio.h>
++
++/* GLB: GPADC clock */
++#define BL808_GLB_ADC_CFG0		0x110
++#define BL808_GLB_GPADC_32M_CLK_DIV	GENMASK(5, 0)
++#define BL808_GLB_GPADC_32M_CLK_SEL	BIT(7)	/* 0 = audio PLL, 1 = xtal */
++#define BL808_GLB_GPADC_32M_DIV_EN	BIT(8)
++
++/* AON: GPADC control */
++#define BL808_AON_GPADC_CMD		0x90c
++#define BL808_GPADC_GLOBAL_EN		BIT(0)
++#define BL808_GPADC_CONV_START		BIT(1)
++#define BL808_GPADC_SOFT_RST		BIT(2)
++#define BL808_GPADC_NEG_SEL		GENMASK(7, 3)
++#define BL808_GPADC_POS_SEL		GENMASK(12, 8)
++#define BL808_GPADC_NEG_GND		BIT(13)
++#define BL808_GPADC_MIC2_DIFF		BIT(19)
++
++#define BL808_AON_GPADC_CONFIG1		0x910
++#define BL808_GPADC_CONT_CONV_EN	BIT(1)
++#define BL808_GPADC_RES_SEL		GENMASK(4, 2)
++#define BL808_GPADC_CLK_DIV_RATIO	GENMASK(20, 18)
++#define BL808_GPADC_V11_SEL		GENMASK(27, 26)
++#define BL808_GPADC_V18_SEL		GENMASK(29, 28)
++#define BL808_GPADC_SCAN_EN		BIT(25)
++
++#define BL808_AON_GPADC_CONFIG2		0x914
++#define BL808_GPADC_DIFF_MODE		BIT(2)
++#define BL808_GPADC_VREF_SEL		BIT(3)	/* 0 = 3.2 V, 1 = 2.0 V */
++#define BL808_GPADC_VBAT_EN		BIT(4)
++#define BL808_GPADC_TS_EN		BIT(6)
++#define BL808_GPADC_PGA_VCM		GENMASK(8, 7)
++#define BL808_GPADC_PGA_OS_CAL		GENMASK(12, 9)
++#define BL808_GPADC_PGA_EN		BIT(13)
++#define BL808_GPADC_PGA_VCMI_EN		BIT(14)
++#define BL808_GPADC_CHOP_MODE		GENMASK(16, 15)
++#define BL808_GPADC_DLY_SEL		GENMASK(28, 26)
++#define BL808_GPADC_PGA1_GAIN		GENMASK(27, 25)
++#define BL808_GPADC_PGA2_GAIN		GENMASK(24, 22)
++
++#define BL808_AON_GPADC_DEFINE		0x938
++#define BL808_GPADC_OS_CAL_DATA		GENMASK(15, 0)
++
++/* GPIP: GPADC result FIFO */
++#define BL808_GPIP_GPADC_CONFIG		0x00
++#define BL808_GPADC_DMA_EN		BIT(0)
++#define BL808_GPADC_FIFO_CLR		BIT(1)
++#define BL808_GPADC_FIFO_NE		BIT(2)
++#define BL808_GPADC_FIFO_DATA_COUNT	GENMASK(21, 16)
++
++#define BL808_GPIP_GPADC_DMA_RDATA	0x04
++#define BL808_GPADC_FIFO_POS_CHAN	GENMASK(25, 21)
++#define BL808_GPADC_FIFO_DATA		GENMASK(15, 0)
++
++#define BL808_GPADC_CHAN_GND		23
++#define BL808_GPADC_RES_12BIT		0
++#define BL808_GPADC_CLK_DIV_32		7
++#define BL808_GPADC_VREF_MV		3200
++#define BL808_GPADC_TIMEOUT_US		100000
++#define BL808_GPADC_MAX_SAMPLES		64
++
++struct bl808_gpadc {
++	void __iomem *gpip;
++	void __iomem *aon;
++	void __iomem *glb;
++	struct mutex lock;
++};
++
++static void bl808_gpadc_update(void __iomem *reg, u32 mask, u32 val)
++{
++	writel((readl(reg) & ~mask) | (val & mask), reg);
++}
++
++static void bl808_gpadc_fifo_clear(struct bl808_gpadc *adc)
++{
++	void __iomem *cfg = adc->gpip + BL808_GPIP_GPADC_CONFIG;
++
++	writel(readl(cfg) | BL808_GPADC_FIFO_CLR, cfg);
++	writel(readl(cfg) & ~BL808_GPADC_FIFO_CLR, cfg);
++}
++
++static void bl808_gpadc_hw_init(struct bl808_gpadc *adc)
++{
++	u32 val;
++
++	/* GPADC clock: crystal (40 MHz) / 2, enabled */
++	val = readl(adc->glb + BL808_GLB_ADC_CFG0);
++	val &= ~BL808_GLB_GPADC_32M_DIV_EN;
++	writel(val, adc->glb + BL808_GLB_ADC_CFG0);
++	val &= ~BL808_GLB_GPADC_32M_CLK_DIV;
++	val |= FIELD_PREP(BL808_GLB_GPADC_32M_CLK_DIV, 1) | BL808_GLB_GPADC_32M_CLK_SEL;
++	writel(val, adc->glb + BL808_GLB_ADC_CFG0);
++	writel(val | BL808_GLB_GPADC_32M_DIV_EN, adc->glb + BL808_GLB_ADC_CFG0);
++
++	/* Enable and reset the converter */
++	bl808_gpadc_update(adc->aon + BL808_AON_GPADC_CMD, BL808_GPADC_GLOBAL_EN, 0);
++	bl808_gpadc_update(adc->aon + BL808_AON_GPADC_CMD, BL808_GPADC_GLOBAL_EN,
++			   BL808_GPADC_GLOBAL_EN);
++	bl808_gpadc_update(adc->aon + BL808_AON_GPADC_CMD, BL808_GPADC_SOFT_RST,
++			   BL808_GPADC_SOFT_RST);
++	udelay(1);
++	bl808_gpadc_update(adc->aon + BL808_AON_GPADC_CMD, BL808_GPADC_SOFT_RST, 0);
++
++	/* 12-bit results, continuous conversion, ADC clock / 32, no scan */
++	val = FIELD_PREP(BL808_GPADC_V18_SEL, 2) |
++	      FIELD_PREP(BL808_GPADC_V11_SEL, 1) |
++	      FIELD_PREP(BL808_GPADC_CLK_DIV_RATIO, BL808_GPADC_CLK_DIV_32) |
++	      FIELD_PREP(BL808_GPADC_RES_SEL, BL808_GPADC_RES_12BIT) |
++	      BL808_GPADC_CONT_CONV_EN;
++	writel(val, adc->aon + BL808_AON_GPADC_CONFIG1);
++	udelay(1);
++
++	/* Single-ended, 3.2 V reference, PGA gains at 1 like Bouffalo's driver */
++	val = FIELD_PREP(BL808_GPADC_DLY_SEL, 2) |
++	      FIELD_PREP(BL808_GPADC_CHOP_MODE, 2) |
++	      FIELD_PREP(BL808_GPADC_PGA1_GAIN, 1) |
++	      FIELD_PREP(BL808_GPADC_PGA2_GAIN, 1) |
++	      BL808_GPADC_PGA_EN |
++	      FIELD_PREP(BL808_GPADC_PGA_OS_CAL, 8) |
++	      FIELD_PREP(BL808_GPADC_PGA_VCM, 1);
++	writel(val, adc->aon + BL808_AON_GPADC_CONFIG2);
++
++	bl808_gpadc_update(adc->aon + BL808_AON_GPADC_CMD,
++			   BL808_GPADC_MIC2_DIFF | BL808_GPADC_NEG_GND | BL808_GPADC_CONV_START,
++			   BL808_GPADC_MIC2_DIFF | BL808_GPADC_NEG_GND);
++
++	bl808_gpadc_update(adc->aon + BL808_AON_GPADC_DEFINE, BL808_GPADC_OS_CAL_DATA, 0);
++
++	/* FIFO: no DMA, threshold 0, cleared */
++	val = readl(adc->gpip + BL808_GPIP_GPADC_CONFIG);
++	val &= ~(BL808_GPADC_DMA_EN | GENMASK(23, 22));
++	writel(val | BL808_GPADC_FIFO_CLR, adc->gpip + BL808_GPIP_GPADC_CONFIG);
++	writel(val & ~BL808_GPADC_FIFO_CLR, adc->gpip + BL808_GPIP_GPADC_CONFIG);
++}
++
++static int bl808_gpadc_read_channel(struct bl808_gpadc *adc, int chan, int *val)
++{
++	void __iomem *cmd = adc->aon + BL808_AON_GPADC_CMD;
++	unsigned int i, seen = 0;
++	u32 raw, cfg;
++	int ret = -ETIMEDOUT;
++
++	bl808_gpadc_update(cmd, BL808_GPADC_POS_SEL | BL808_GPADC_NEG_SEL,
++			   FIELD_PREP(BL808_GPADC_POS_SEL, chan) |
++			   FIELD_PREP(BL808_GPADC_NEG_SEL, BL808_GPADC_CHAN_GND));
++
++	bl808_gpadc_fifo_clear(adc);
++
++	/* Restart conversion */
++	bl808_gpadc_update(cmd, BL808_GPADC_CONV_START, 0);
++	usleep_range(10, 20);
++	bl808_gpadc_update(cmd, BL808_GPADC_CONV_START, BL808_GPADC_CONV_START);
++
++	for (i = 0; i < BL808_GPADC_MAX_SAMPLES; i++) {
++		ret = readl_poll_timeout(adc->gpip + BL808_GPIP_GPADC_CONFIG, cfg,
++					 cfg & BL808_GPADC_FIFO_NE, 10,
++					 BL808_GPADC_TIMEOUT_US);
++		if (ret)
++			break;
++
++		raw = readl(adc->gpip + BL808_GPIP_GPADC_DMA_RDATA);
++		if (FIELD_GET(BL808_GPADC_FIFO_POS_CHAN, raw) != chan)
++			continue;
++
++		/* Drop the first results after a channel change */
++		if (seen++ < 4)
++			continue;
++
++		/* 12-bit result is left aligned in the low 16 bits */
++		*val = FIELD_GET(BL808_GPADC_FIFO_DATA, raw) >> 4;
++		ret = 0;
++		break;
++	}
++
++	bl808_gpadc_update(cmd, BL808_GPADC_CONV_START, 0);
++	bl808_gpadc_fifo_clear(adc);
++
++	return ret == -ETIMEDOUT ? ret : (seen > 4 ? 0 : -EIO);
++}
++
++static int bl808_gpadc_read_raw(struct iio_dev *indio_dev,
++				struct iio_chan_spec const *chan,
++				int *val, int *val2, long mask)
++{
++	struct bl808_gpadc *adc = iio_priv(indio_dev);
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		mutex_lock(&adc->lock);
++		ret = bl808_gpadc_read_channel(adc, chan->channel, val);
++		mutex_unlock(&adc->lock);
++		return ret ? ret : IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		/* mV = raw * 3200 / 4096 */
++		*val = BL808_GPADC_VREF_MV;
++		*val2 = 12;
++		return IIO_VAL_FRACTIONAL_LOG2;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info bl808_gpadc_info = {
++	.read_raw = bl808_gpadc_read_raw,
++};
++
++#define BL808_GPADC_CHAN(idx) {					\
++	.type = IIO_VOLTAGE,					\
++	.indexed = 1,						\
++	.channel = (idx),					\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),	\
++}
++
++static const struct iio_chan_spec bl808_gpadc_channels[] = {
++	BL808_GPADC_CHAN(0),
++	BL808_GPADC_CHAN(1),
++	BL808_GPADC_CHAN(2),
++	BL808_GPADC_CHAN(3),
++	BL808_GPADC_CHAN(4),
++	BL808_GPADC_CHAN(5),
++	BL808_GPADC_CHAN(6),
++	BL808_GPADC_CHAN(7),
++	BL808_GPADC_CHAN(8),
++	BL808_GPADC_CHAN(9),
++	BL808_GPADC_CHAN(10),
++	BL808_GPADC_CHAN(11),
++};
++
++/*
++ * Map a named register range without request_mem_region(). The GLB range is
++ * shared with other devices that already own parts of it.
++ */
++static void __iomem *bl808_gpadc_map(struct platform_device *pdev, const char *name)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return IOMEM_ERR_PTR(-EINVAL);
++
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
++	       IOMEM_ERR_PTR(-ENOMEM);
++}
++
++static int bl808_gpadc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct iio_dev *indio_dev;
++	struct bl808_gpadc *adc;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*adc));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	adc = iio_priv(indio_dev);
++
++	adc->gpip = bl808_gpadc_map(pdev, "gpip");
++	if (IS_ERR(adc->gpip))
++		return dev_err_probe(dev, PTR_ERR(adc->gpip), "failed to map GPIP\n");
++
++	adc->aon = bl808_gpadc_map(pdev, "aon");
++	if (IS_ERR(adc->aon))
++		return dev_err_probe(dev, PTR_ERR(adc->aon), "failed to map AON\n");
++
++	/*
++	 * The GLB range overlaps the pinctrl, syscon and interrupt controller
++	 * regions, so it cannot be requested exclusively. Map it without
++	 * reserving it, like the PWM driver does.
++	 */
++	adc->glb = bl808_gpadc_map(pdev, "glb");
++	if (IS_ERR(adc->glb))
++		return dev_err_probe(dev, PTR_ERR(adc->glb), "failed to map GLB\n");
++
++	ret = devm_mutex_init(dev, &adc->lock);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to init lock\n");
++
++	bl808_gpadc_hw_init(adc);
++
++	indio_dev->name = "bl808-gpadc";
++	indio_dev->info = &bl808_gpadc_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = bl808_gpadc_channels;
++	indio_dev->num_channels = ARRAY_SIZE(bl808_gpadc_channels);
++
++	ret = devm_iio_device_register(dev, indio_dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register IIO device\n");
++
++	dev_info(dev, "BL808 GPADC ready, 12-bit, 3.2 V reference\n");
++	return 0;
++}
++
++static const struct of_device_id bl808_gpadc_of_match[] = {
++	{ .compatible = "bflb,bl808-gpadc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_gpadc_of_match);
++
++static struct platform_driver bl808_gpadc_driver = {
++	.probe = bl808_gpadc_probe,
++	.driver = {
++		.name = "bl808-gpadc",
++		.of_match_table = bl808_gpadc_of_match,
++	},
++};
++module_platform_driver(bl808_gpadc_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 GPADC driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/iio/adc/Kconfig b/drivers/iio/adc/Kconfig
+--- a/drivers/iio/adc/Kconfig
++++ b/drivers/iio/adc/Kconfig
+@@ -1531,6 +1531,18 @@
+ 	  To compile this driver as a module, choose M here: the module will be
+ 	  called sun4i-gpadc-iio.
+ 
++config BL808_GPADC
++	tristate "Bouffalo Lab BL808 GPADC driver"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM && OF
++	help
++	  Say yes here to build support for the general purpose ADC (GPADC)
++	  of the Bouffalo Lab BL808 SoC. It provides single-shot 12-bit reads
++	  of the external ADC channels.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called bl808-gpadc.
++
+ config SUN20I_GPADC
+ 	tristate "Allwinner D1/T113s/T507/R329 and similar GPADCs driver"
+ 	depends on ARCH_SUNXI || COMPILE_TEST
+diff --git a/drivers/iio/adc/Makefile b/drivers/iio/adc/Makefile
+--- a/drivers/iio/adc/Makefile
++++ b/drivers/iio/adc/Makefile
+@@ -132,6 +132,7 @@
+ obj-$(CONFIG_STM32_DFSDM_ADC) += stm32-dfsdm-adc.o
+ obj-$(CONFIG_STM32_DFSDM_CORE) += stm32-dfsdm-core.o
+ obj-$(CONFIG_STMPE_ADC) += stmpe-adc.o
++obj-$(CONFIG_BL808_GPADC) += bl808-gpadc.o
+ obj-$(CONFIG_SUN20I_GPADC) += sun20i-gpadc-iio.o
+ obj-$(CONFIG_SUN4I_GPADC) += sun4i-gpadc-iio.o
+ obj-$(CONFIG_TI_ADC081C) += ti-adc081c.o
+
+Signed-off-by: Roofio <novaadage@gmail.com>
