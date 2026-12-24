@@ -1,0 +1,49 @@
+From: Roofio <novaadage@gmail.com>
+Date: Thu, 24 Dec 2026 11:32:00 -0500
+Subject: [PATCH] riscv: dts: bouffalolab: add USB 2.0 OTG and enable gadget on Ox64
+
+Add the BL808 PDS syscon (0x2000e000) and Faraday FOTG210 USB 2.0 OTG
+controller node (0x20072000, M0IC IRQ 21) to bl808.dtsi, and enable it
+in peripheral (gadget) mode on the Pine64 Ox64 (wired to USB-C port J2).
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -177,3 +177,13 @@
+ 	pinctrl-0 = <&gpadc_pins>;
+ 	status = "okay";
+ };
++
++/*
++ * USB 2.0 OTG controller wired to USB Type-C port J2 (USB_DP/USB_DN via
++ * R9/R8 22R). Enabled in peripheral (gadget) mode for USB serial console
++ * (/dev/ttyGS0) over a standard USB-C data cable.
++ */
++&usb0 {
++	dr_mode = "peripheral";
++	status = "okay";
++};
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -174,6 +174,20 @@
+ 			status = "disabled";
+ 		};
+ 
++		pds: syscon@2000e000 {
++			compatible = "bflb,bl808-pds", "syscon";
++			reg = <0x2000e000 0x1000>;
++		};
++
++		usb0: usb@20072000 {
++			compatible = "bflb,bl808-usb", "faraday,fotg210";
++			reg = <0x20072000 0x1000>;
++			interrupts-extended = <&m0ic 21>;
++			bflb,pds = <&pds>;
++			dr_mode = "peripheral";
++			status = "disabled";
++		};
++
+ 		/*
+ 		ipclic: mailbox@30005000 {
+ 			compatible = "bflb,bl808-ipc";
