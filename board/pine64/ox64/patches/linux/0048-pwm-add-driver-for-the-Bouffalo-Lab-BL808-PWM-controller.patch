@@ -1,0 +1,387 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] pwm: add driver for the Bouffalo Lab BL808 PWM controller
+
+The BL808 PWM block has two groups (PWM0 and PWM1) of four channels each.
+The driver exposes the eight positive outputs as one PWM chip, driven from
+the 40 MHz crystal. Channels 0-3 are PWM0 CH0-CH3 and channels 4-7 are
+PWM1 CH0-CH3. The four channels of a group share one counter, so they
+always run at the same period.
+
+---
+diff --git a/drivers/pwm/pwm-bl808.c b/drivers/pwm/pwm-bl808.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/pwm/pwm-bl808.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 PWM controller driver
++ *
++ * The BL808 PWM block holds two independent PWM groups (PWM0 and PWM1). Each
++ * group has its own clock divider, period counter and four channels, and each
++ * channel drives one "positive" output. Linux sees the eight positive outputs
++ * as pwmchipN channels 0-3 (PWM0 CH0-CH3) and 4-7 (PWM1 CH0-CH3).
++ *
++ * Because the four channels of a group share one counter, they always run at
++ * the same period. Changing the period of one channel changes it for the
++ * whole group.
++ *
++ * Register layout and bit meanings follow Bouffalo's BL808 SDK
++ * (bl808_driver: pwm_reg.h, bl808_pwm.c) and the BL808 datasheet.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pwm.h>
++
++/* Global control registers, shared with other peripherals */
++#define BL808_GLB_BASE			0x20000000
++#define BL808_GLB_PWM_CFG0		0x1d0	/* reg_pwm1_io_sel, reg_pwm2_io_sel */
++#define BL808_GLB_PWM_CFG0_MASK		GENMASK(1, 0)
++#define BL808_GLB_CGEN_CFG1		0x584
++#define BL808_GLB_CGEN_S1A_PWM		BIT(20)
++
++/* PWM block: 0x00 interrupt config, 0x40 PWM0 group, 0x80 PWM1 group */
++#define BL808_PWM_GROUP_BASE		0x40
++#define BL808_PWM_GROUP_STRIDE		0x40
++#define BL808_PWM_GROUPS		2
++#define BL808_PWM_CHANS_PER_GROUP	4
++#define BL808_PWM_NUM_CHANS		(BL808_PWM_GROUPS * BL808_PWM_CHANS_PER_GROUP)
++
++#define BL808_PWM_CONFIG0		0x00
++#define BL808_PWM_CLK_DIV		GENMASK(15, 0)
++#define BL808_PWM_STOP_EN		BIT(27)
++#define BL808_PWM_STS_STOP		BIT(29)
++#define BL808_PWM_CLK_SEL		GENMASK(31, 30)
++#define BL808_PWM_CLK_SEL_XTAL		0
++
++#define BL808_PWM_CONFIG1		0x04
++#define BL808_PWM_CH_PEN(ch)		BIT(4 * (ch))		/* positive output enable */
++#define BL808_PWM_CH_PPL(ch)		BIT(16 + 2 * (ch))	/* 1 = active high */
++
++#define BL808_PWM_PERIOD		0x08
++#define BL808_PWM_PERIOD_MASK		GENMASK(15, 0)
++
++#define BL808_PWM_DEAD_TIME		0x0c
++
++#define BL808_PWM_CH_THRE(ch)		(0x10 + 4 * (ch))
++#define BL808_PWM_THRE_LOW		GENMASK(15, 0)
++#define BL808_PWM_THRE_HIGH		GENMASK(31, 16)
++
++#define BL808_PWM_MAX_COUNT		0xffff
++#define BL808_PWM_DEFAULT_XTAL		40000000
++#define BL808_PWM_STOP_TIMEOUT_US	10000
++
++struct bl808_pwm {
++	void __iomem *base;
++	void __iomem *glb;
++	struct clk *clk;
++	unsigned long clk_rate;
++	struct mutex lock;	/* protects the shared group counters */
++};
++
++static void __iomem *bl808_pwm_group(struct bl808_pwm *bp, unsigned int hwpwm)
++{
++	return bp->base + BL808_PWM_GROUP_BASE +
++	       (hwpwm / BL808_PWM_CHANS_PER_GROUP) * BL808_PWM_GROUP_STRIDE;
++}
++
++static int bl808_pwm_group_stop(void __iomem *grp)
++{
++	u32 val = readl(grp + BL808_PWM_CONFIG0);
++
++	writel(val | BL808_PWM_STOP_EN, grp + BL808_PWM_CONFIG0);
++
++	return readl_poll_timeout_atomic(grp + BL808_PWM_CONFIG0, val,
++					 val & BL808_PWM_STS_STOP, 1,
++					 BL808_PWM_STOP_TIMEOUT_US);
++}
++
++static void bl808_pwm_group_start(void __iomem *grp)
++{
++	writel(readl(grp + BL808_PWM_CONFIG0) & ~BL808_PWM_STOP_EN,
++	       grp + BL808_PWM_CONFIG0);
++}
++
++static bool bl808_pwm_group_running(void __iomem *grp)
++{
++	return !(readl(grp + BL808_PWM_CONFIG0) & BL808_PWM_STOP_EN);
++}
++
++/* Number of outputs of this group that are enabled, not counting @except */
++static unsigned int bl808_pwm_group_active(void __iomem *grp, int except)
++{
++	u32 cfg1 = readl(grp + BL808_PWM_CONFIG1);
++	unsigned int ch, n = 0;
++
++	for (ch = 0; ch < BL808_PWM_CHANS_PER_GROUP; ch++)
++		if (ch != except && (cfg1 & BL808_PWM_CH_PEN(ch)))
++			n++;
++
++	return n;
++}
++
++/* Counter clock after the group's divider, in Hz */
++static u64 bl808_pwm_group_clk(struct bl808_pwm *bp, void __iomem *grp)
++{
++	u32 div = FIELD_GET(BL808_PWM_CLK_DIV, readl(grp + BL808_PWM_CONFIG0));
++
++	return div_u64(bp->clk_rate, div ? div : 1);
++}
++
++static u64 bl808_pwm_counts_to_ns(u64 counts, u64 clk)
++{
++	return DIV64_U64_ROUND_UP(counts * NSEC_PER_SEC, clk);
++}
++
++static int bl808_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
++			   const struct pwm_state *state)
++{
++	struct bl808_pwm *bp = pwmchip_get_drvdata(chip);
++	unsigned int ch = pwm->hwpwm % BL808_PWM_CHANS_PER_GROUP;
++	void __iomem *grp = bl808_pwm_group(bp, pwm->hwpwm);
++	bool others;
++	u64 ticks, div, period, duty;
++	u32 cfg0, cfg1, thre;
++	int ret = 0;
++
++	mutex_lock(&bp->lock);
++
++	cfg1 = readl(grp + BL808_PWM_CONFIG1);
++	others = bl808_pwm_group_active(grp, ch) > 0;
++
++	if (!state->enabled) {
++		cfg1 &= ~BL808_PWM_CH_PEN(ch);
++		writel(cfg1, grp + BL808_PWM_CONFIG1);
++		if (!others && bl808_pwm_group_running(grp))
++			bl808_pwm_group_stop(grp);
++		goto out;
++	}
++
++	if (others) {
++		/*
++		 * Another channel of this group is running, so keep the
++		 * group's period and use the closest duty cycle we can.
++		 */
++		u64 gclk = bl808_pwm_group_clk(bp, grp);
++
++		period = FIELD_GET(BL808_PWM_PERIOD_MASK, readl(grp + BL808_PWM_PERIOD));
++		if (!period) {
++			ret = -EINVAL;
++			goto out;
++		}
++		duty = mul_u64_u64_div_u64(state->duty_cycle, gclk, NSEC_PER_SEC);
++		if (duty > period)
++			duty = period;
++	} else {
++		/* ticks of the undivided input clock in one period */
++		ticks = mul_u64_u64_div_u64(state->period, bp->clk_rate, NSEC_PER_SEC);
++		if (!ticks)
++			ticks = 1;
++		div = DIV64_U64_ROUND_UP(ticks, BL808_PWM_MAX_COUNT);
++		if (div < 1)
++			div = 1;
++		if (div > BL808_PWM_MAX_COUNT) {
++			ret = -EINVAL;
++			goto out;
++		}
++		period = DIV64_U64_ROUND_CLOSEST(ticks, div);
++		if (!period)
++			period = 1;
++		if (period > BL808_PWM_MAX_COUNT)
++			period = BL808_PWM_MAX_COUNT;
++
++		duty = mul_u64_u64_div_u64(state->duty_cycle, bp->clk_rate,
++					   (u64)NSEC_PER_SEC * div);
++		if (duty > period)
++			duty = period;
++
++		ret = bl808_pwm_group_stop(grp);
++		if (ret)
++			goto out;
++
++		cfg0 = readl(grp + BL808_PWM_CONFIG0);
++		cfg0 &= ~(BL808_PWM_CLK_DIV | BL808_PWM_CLK_SEL);
++		cfg0 |= FIELD_PREP(BL808_PWM_CLK_DIV, div);
++		cfg0 |= FIELD_PREP(BL808_PWM_CLK_SEL, BL808_PWM_CLK_SEL_XTAL);
++		writel(cfg0, grp + BL808_PWM_CONFIG0);
++
++		writel(FIELD_PREP(BL808_PWM_PERIOD_MASK, period), grp + BL808_PWM_PERIOD);
++	}
++
++	/* Output is active between threshold low (0) and threshold high (duty) */
++	thre = FIELD_PREP(BL808_PWM_THRE_HIGH, duty);
++	writel(thre, grp + BL808_PWM_CH_THRE(ch));
++
++	if (state->polarity == PWM_POLARITY_NORMAL)
++		cfg1 |= BL808_PWM_CH_PPL(ch);
++	else
++		cfg1 &= ~BL808_PWM_CH_PPL(ch);
++	cfg1 |= BL808_PWM_CH_PEN(ch);
++	writel(cfg1, grp + BL808_PWM_CONFIG1);
++
++	if (!bl808_pwm_group_running(grp))
++		bl808_pwm_group_start(grp);
++out:
++	mutex_unlock(&bp->lock);
++	return ret;
++}
++
++static int bl808_pwm_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
++			       struct pwm_state *state)
++{
++	struct bl808_pwm *bp = pwmchip_get_drvdata(chip);
++	unsigned int ch = pwm->hwpwm % BL808_PWM_CHANS_PER_GROUP;
++	void __iomem *grp = bl808_pwm_group(bp, pwm->hwpwm);
++	u64 gclk, period, duty;
++	u32 cfg1, thre;
++
++	mutex_lock(&bp->lock);
++
++	cfg1 = readl(grp + BL808_PWM_CONFIG1);
++	thre = readl(grp + BL808_PWM_CH_THRE(ch));
++	period = FIELD_GET(BL808_PWM_PERIOD_MASK, readl(grp + BL808_PWM_PERIOD));
++	duty = FIELD_GET(BL808_PWM_THRE_HIGH, thre);
++	gclk = bl808_pwm_group_clk(bp, grp);
++
++	if (duty > period)
++		duty = period;
++
++	state->period = bl808_pwm_counts_to_ns(period, gclk);
++	state->duty_cycle = bl808_pwm_counts_to_ns(duty, gclk);
++	state->polarity = (cfg1 & BL808_PWM_CH_PPL(ch)) ? PWM_POLARITY_NORMAL :
++							 PWM_POLARITY_INVERSED;
++	state->enabled = (cfg1 & BL808_PWM_CH_PEN(ch)) && bl808_pwm_group_running(grp);
++
++	mutex_unlock(&bp->lock);
++	return 0;
++}
++
++static const struct pwm_ops bl808_pwm_ops = {
++	.apply = bl808_pwm_apply,
++	.get_state = bl808_pwm_get_state,
++};
++
++static int bl808_pwm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pwm_chip *chip;
++	struct bl808_pwm *bp;
++	unsigned int g;
++	int ret;
++
++	chip = devm_pwmchip_alloc(dev, BL808_PWM_NUM_CHANS, sizeof(*bp));
++	if (IS_ERR(chip))
++		return PTR_ERR(chip);
++
++	bp = pwmchip_get_drvdata(chip);
++
++	bp->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(bp->base))
++		return PTR_ERR(bp->base);
++
++	bp->glb = devm_ioremap(dev, BL808_GLB_BASE, 0x1000);
++	if (!bp->glb)
++		return -ENOMEM;
++
++	bp->clk = devm_clk_get_optional_enabled(dev, NULL);
++	if (IS_ERR(bp->clk))
++		return dev_err_probe(dev, PTR_ERR(bp->clk), "failed to get clock\n");
++
++	bp->clk_rate = bp->clk ? clk_get_rate(bp->clk) : 0;
++	if (!bp->clk_rate)
++		bp->clk_rate = BL808_PWM_DEFAULT_XTAL;
++
++	ret = devm_mutex_init(dev, &bp->lock);
++	if (ret)
++		return ret;
++
++	/* Ungate the PWM peripheral clock */
++	writel(readl(bp->glb + BL808_GLB_CGEN_CFG1) | BL808_GLB_CGEN_S1A_PWM,
++	       bp->glb + BL808_GLB_CGEN_CFG1);
++
++	/* Default pin mapping: pwm0 -> PWM0 outputs, pwm1 -> PWM1 outputs */
++	writel(readl(bp->glb + BL808_GLB_PWM_CFG0) & ~BL808_GLB_PWM_CFG0_MASK,
++	       bp->glb + BL808_GLB_PWM_CFG0);
++
++	for (g = 0; g < BL808_PWM_GROUPS; g++) {
++		void __iomem *grp = bp->base + BL808_PWM_GROUP_BASE +
++				    g * BL808_PWM_GROUP_STRIDE;
++		u32 cfg0 = readl(grp + BL808_PWM_CONFIG0);
++
++		cfg0 &= ~BL808_PWM_CLK_SEL;
++		cfg0 |= FIELD_PREP(BL808_PWM_CLK_SEL, BL808_PWM_CLK_SEL_XTAL);
++		writel(cfg0 | BL808_PWM_STOP_EN, grp + BL808_PWM_CONFIG0);
++		writel(0, grp + BL808_PWM_CONFIG1);
++		writel(0, grp + BL808_PWM_DEAD_TIME);
++	}
++
++	chip->ops = &bl808_pwm_ops;
++
++	ret = devm_pwmchip_add(dev, chip);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to add PWM chip\n");
++
++	return 0;
++}
++
++static const struct of_device_id bl808_pwm_of_match[] = {
++	{ .compatible = "bflb,bl808-pwm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_pwm_of_match);
++
++static struct platform_driver bl808_pwm_driver = {
++	.probe = bl808_pwm_probe,
++	.driver = {
++		.name = "bl808-pwm",
++		.of_match_table = bl808_pwm_of_match,
++	},
++};
++module_platform_driver(bl808_pwm_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 PWM controller driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/pwm/Kconfig b/drivers/pwm/Kconfig
+--- a/drivers/pwm/Kconfig
++++ b/drivers/pwm/Kconfig
+@@ -165,6 +165,18 @@
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called pwm-bcm-kona.
+ 
++config PWM_BL808
++	tristate "Bouffalo Lab BL808 PWM support"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM && OF
++	help
++	  Generic PWM framework driver for the PWM controller of the
++	  Bouffalo Lab BL808 SoC. It has two PWM groups with four channels
++	  each, which are exposed as eight PWM channels.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called pwm-bl808.
++
+ config PWM_BERLIN
+ 	tristate "Marvell Berlin PWM support"
+ 	depends on ARCH_BERLIN || COMPILE_TEST
+diff --git a/drivers/pwm/Makefile b/drivers/pwm/Makefile
+--- a/drivers/pwm/Makefile
++++ b/drivers/pwm/Makefile
+@@ -11,6 +11,7 @@
+ obj-$(CONFIG_PWM_BCM2835)	+= pwm-bcm2835.o
+ obj-$(CONFIG_PWM_BCM_IPROC)	+= pwm-bcm-iproc.o
+ obj-$(CONFIG_PWM_BCM_KONA)	+= pwm-bcm-kona.o
++obj-$(CONFIG_PWM_BL808)		+= pwm-bl808.o
+ obj-$(CONFIG_PWM_BERLIN)	+= pwm-berlin.o
+ obj-$(CONFIG_PWM_BRCMSTB)	+= pwm-brcmstb.o
+ obj-$(CONFIG_PWM_CLK)		+= pwm-clk.o
+
+Signed-off-by: Roofio <novaadage@gmail.com>
