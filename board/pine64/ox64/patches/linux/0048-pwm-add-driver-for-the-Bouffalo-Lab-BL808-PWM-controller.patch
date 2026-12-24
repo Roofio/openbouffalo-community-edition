@@ -12,7 +12,7 @@ diff --git a/drivers/pwm/pwm-bl808.c b/drivers/pwm/pwm-bl808.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/pwm/pwm-bl808.c
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,386 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Bouffalo Lab BL808 PWM controller driver
@@ -367,7 +367,9 @@ new file mode 100644
 +		cfg0 &= ~BL808_PWM_CLK_SEL;
 +		cfg0 |= FIELD_PREP(BL808_PWM_CLK_SEL, BL808_PWM_CLK_SEL_XTAL);
 +		writel(cfg0 | BL808_PWM_STOP_EN, grp + BL808_PWM_CONFIG0);
-+		writel(0, grp + BL808_PWM_CONFIG1);
++		writel(BL808_PWM_CH_PPL(0) | BL808_PWM_CH_PPL(1) |
++		       BL808_PWM_CH_PPL(2) | BL808_PWM_CH_PPL(3),
++		       grp + BL808_PWM_CONFIG1);
 +		writel(0, grp + BL808_PWM_DEAD_TIME);
 +	}
 +
