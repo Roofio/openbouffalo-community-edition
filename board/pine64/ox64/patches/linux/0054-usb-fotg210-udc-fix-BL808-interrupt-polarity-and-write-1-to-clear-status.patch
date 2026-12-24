@@ -1,0 +1,148 @@
+From: Roofio <novaadage@gmail.com>
+Date: Thu, 24 Dec 2026 12:10:00 -0500
+Subject: [PATCH] usb: fotg210: udc: fix BL808 interrupt polarity and write-1-to-clear status
+
+On the Pine64 Ox64 the kernel hangs solid right after
+"fotg210 ... no PHY found" once the NULL-driver guard is in place.
+Two BL808 integration differences from the mainline fotg210 UDC cause
+a level-triggered interrupt storm:
+
+- fotg210_init() sets GMIR_INT_POLARITY (active high). The BL808 wires
+  the USB interrupt active low; the Bouffalo SDK never sets this bit.
+  With the polarity inverted the IRQ line is asserted permanently, so
+  request_irq() storms immediately and silently.
+- The BL808 interrupt status registers (DEV_ISG0/1/2, TX0BYTE, RX0BYTE)
+  are write-1-to-clear: the Bouffalo SDK clears them by writing the
+  bits to clear. fotg210_ack_int() and the tx/rx 0-byte clears instead
+  read, clear the bits and write back, which never clears a W1C bit.
+  The first USB bus reset would therefore re-storm forever.
+
+For "bflb,bl808-usb" leave the polarity bit clear, clear status by
+writing the bits, clear stale status in fotg210_init(), and read (and
+so clear) a SETUP packet that arrives while no gadget driver is bound.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/fotg210-udc.h
++++ b/drivers/usb/fotg210/fotg210-udc.h
+@@ -238,6 +238,7 @@
+ 
+ 	struct device			*dev;
+ 	struct fotg210			*fotg;
++	bool				bl808;		/* Bouffalo Lab BL808 integration */
+ 	struct usb_phy			*phy;
+ 	struct usb_gadget		gadget;
+ 	struct usb_gadget_driver	*driver;
+--- a/drivers/usb/fotg210/fotg210-udc.c
++++ b/drivers/usb/fotg210/fotg210-udc.c
+@@ -31,7 +31,20 @@
+ 
+ static void fotg210_ack_int(struct fotg210_udc *fotg210, u32 offset, u32 mask)
+ {
+-	u32 value = ioread32(fotg210->reg + offset);
++	u32 value;
++
++	/*
++	 * On the BL808 the interrupt status registers are write-1-to-clear
++	 * (Bouffalo SDK writes just the bits to clear). The read-modify-write
++	 * below writes 0 to those bits, so they would never clear and the
++	 * level-triggered IRQ would storm forever.
++	 */
++	if (fotg210->bl808) {
++		iowrite32(mask, fotg210->reg + offset);
++		return;
++	}
++
++	value = ioread32(fotg210->reg + offset);
+ 
+ 	value &= ~mask;
+ 	iowrite32(value, fotg210->reg + offset);
+@@ -548,7 +561,15 @@
+ 
+ static void fotg210_clear_tx0byte(struct fotg210_udc *fotg210)
+ {
+-	u32 value = ioread32(fotg210->reg + FOTG210_TX0BYTE);
++	u32 value;
++
++	if (fotg210->bl808) {
++		iowrite32(TX0BYTE_EP1 | TX0BYTE_EP2 | TX0BYTE_EP3 | TX0BYTE_EP4,
++			  fotg210->reg + FOTG210_TX0BYTE);
++		return;
++	}
++
++	value = ioread32(fotg210->reg + FOTG210_TX0BYTE);
+ 
+ 	value &= ~(TX0BYTE_EP1 | TX0BYTE_EP2 | TX0BYTE_EP3
+ 		   | TX0BYTE_EP4);
+@@ -557,7 +578,15 @@
+ 
+ static void fotg210_clear_rx0byte(struct fotg210_udc *fotg210)
+ {
+-	u32 value = ioread32(fotg210->reg + FOTG210_RX0BYTE);
++	u32 value;
++
++	if (fotg210->bl808) {
++		iowrite32(RX0BYTE_EP1 | RX0BYTE_EP2 | RX0BYTE_EP3 | RX0BYTE_EP4,
++			  fotg210->reg + FOTG210_RX0BYTE);
++		return;
++	}
++
++	value = ioread32(fotg210->reg + FOTG210_RX0BYTE);
+ 
+ 	value &= ~(RX0BYTE_EP1 | RX0BYTE_EP2 | RX0BYTE_EP3
+ 		   | RX0BYTE_EP4);
+@@ -954,7 +983,10 @@
+ 		}
+ 
+ 		if (int_grp0 & DISGR0_CX_SETUP_INT) {
+-			if (fotg210->driver && fotg210_setup_packet(fotg210, &ctrl)) {
++			if (!fotg210->driver && fotg210->bl808) {
++				/* reading the SETUP packet clears CX_SETUP_INT */
++				fotg210_rdsetupp(fotg210, (u8 *)&ctrl);
++			} else if (fotg210->driver && fotg210_setup_packet(fotg210, &ctrl)) {
+ 				spin_unlock(&fotg210->lock);
+ 				if (fotg210->driver->setup(&fotg210->gadget,
+ 							   &ctrl) < 0)
+@@ -1052,9 +1084,17 @@
+ {
+ 	u32 value;
+ 
+-	/* disable global interrupt and set int polarity to active high */
+-	iowrite32(GMIR_MHC_INT | GMIR_MOTG_INT | GMIR_INT_POLARITY,
+-		  fotg210->reg + FOTG210_GMIR);
++	/*
++	 * Disable global interrupt and set int polarity to active high.
++	 * The BL808 wires the USB interrupt active low to its interrupt
++	 * controller (the Bouffalo SDK never sets the polarity bit), so
++	 * leave GMIR_INT_POLARITY clear there; otherwise the level-triggered
++	 * line stays asserted and request_irq() storms immediately.
++	 */
++	value = GMIR_MHC_INT | GMIR_MOTG_INT;
++	if (!fotg210->bl808)
++		value |= GMIR_INT_POLARITY;
++	iowrite32(value, fotg210->reg + FOTG210_GMIR);
+ 
+ 	/* mask interrupts for groups other than 0-2 */
+ 	iowrite32(~(DMIGR_MINT_G0 | DMIGR_MINT_G1 | DMIGR_MINT_G2),
+@@ -1083,6 +1123,13 @@
+ 	value = ioread32(fotg210->reg + FOTG210_DMISGR0);
+ 	value |= DMISGR0_MCX_COMEND;
+ 	iowrite32(value, fotg210->reg + FOTG210_DMISGR0);
++
++	/* BL808: clear any stale pending interrupt status (write-1-to-clear) */
++	if (fotg210->bl808) {
++		iowrite32(~(u32)0, fotg210->reg + FOTG210_DISGR0);
++		iowrite32(~(u32)0, fotg210->reg + FOTG210_DISGR1);
++		iowrite32(~(u32)0, fotg210->reg + FOTG210_DISGR2);
++	}
+ }
+ 
+ static int fotg210_udc_stop(struct usb_gadget *g)
+@@ -1203,6 +1250,7 @@
+ 
+ 	fotg210->dev = dev;
+ 	fotg210->fotg = fotg;
++	fotg210->bl808 = of_device_is_compatible(dev->of_node, "bflb,bl808-usb");
+ 
+ 	fotg210->phy = devm_usb_get_phy_by_phandle(dev, "usb-phy", 0);
+ 	if (IS_ERR(fotg210->phy)) {
