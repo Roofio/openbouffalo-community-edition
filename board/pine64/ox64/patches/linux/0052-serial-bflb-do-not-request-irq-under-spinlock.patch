@@ -1,0 +1,41 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] serial: bflb: do not request the IRQ under a spinlock
+
+Requesting and freeing an interrupt can sleep. Do both outside the port
+spinlock. This also avoids returning with the lock held if requesting
+the interrupt fails.
+
+---
+diff --git a/drivers/tty/serial/bflb_uart.c b/drivers/tty/serial/bflb_uart.c
+index 5fb8d52..06ad391 100644
+--- a/drivers/tty/serial/bflb_uart.c
++++ b/drivers/tty/serial/bflb_uart.c
+@@ -359,8 +359,7 @@ static int bflb_uart_startup(struct uart_port *port)
+ 
+ 	dev_dbg(port->dev, "startup %s\n", port->name);
+ 
+-	spin_lock_irqsave(&port->lock, flags);
+-
++	/* May sleep, so not under the port lock */
+ 	ret = devm_request_irq(port->dev, port->irq, bflb_uart_interrupt,
+ 			       IRQF_SHARED, port->name, bp);
+ 	if (ret) {
+@@ -369,6 +368,8 @@ static int bflb_uart_startup(struct uart_port *port)
+ 		return ret;
+ 	}
+ 
++	spin_lock_irqsave(&port->lock, flags);
++
+ 	val = rdl(port, UART_INT_MASK);
+ 	val |= 0xfff;
+ 	wrl(port, UART_INT_MASK, val);
+@@ -411,8 +412,8 @@ static void bflb_uart_shutdown(struct uart_port *port)
+ 	spin_lock_irqsave(&port->lock, flags);
+ 	/* mask all interrupts now */
+ 	wrl(port, UART_INT_MASK, UART_UTX_END_INT | UART_URX_END_INT);
+-	devm_free_irq(port->dev, port->irq, bp);
+ 	spin_unlock_irqrestore(&port->lock, flags);
++	devm_free_irq(port->dev, port->irq, bp);
+ }
+ 
+ static const char *bflb_uart_type(struct uart_port *port)

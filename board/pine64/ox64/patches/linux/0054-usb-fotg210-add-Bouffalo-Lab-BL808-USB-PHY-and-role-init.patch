@@ -1,0 +1,137 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] usb: fotg210: add Bouffalo Lab BL808 USB PHY and role init
+
+The BL808 USB controller is a Faraday FOTG210 derivative, but its PHY
+is not a generic PHY. It is powered up and brought out of reset through
+the PDS block (USB_CTL at 0x2000e500, USB_PHY_CTRL at 0x2000e504).
+
+Allow USB_FOTG210 to be built for SOC_BOUFFALOLAB, and add the PHY
+power-up sequence used by the Bouffalo SDK for "bflb,bl808-usb":
+select the 40 MHz crystal, power the USB 3.3 V switch, release the PHY
+power-on reset, pulse the USB software reset, release external suspend,
+and select the peripheral (B-device) or host (A-device) role through
+IDDIG. The PDS registers are reached through the "bflb,pds" syscon
+phandle.
+
+Signed-off-by: Roofio <novaadage@gmail.com>
+---
+--- a/drivers/usb/fotg210/Kconfig
++++ b/drivers/usb/fotg210/Kconfig
+@@ -4,7 +4,7 @@
+ 	tristate "Faraday FOTG210 USB2 Dual Role controller"
+ 	depends on USB || USB_GADGET
+ 	depends on HAS_DMA && HAS_IOMEM
+-	depends on ARCH_GEMINI || COMPILE_TEST
++	depends on ARCH_GEMINI || SOC_BOUFFALOLAB || COMPILE_TEST
+ 	default ARCH_GEMINI
+ 	select MFD_SYSCON
+ 	help
+--- a/drivers/usb/fotg210/fotg210-core.c
++++ b/drivers/usb/fotg210/fotg210-core.c
+@@ -7,6 +7,7 @@
+  */
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+@@ -24,6 +25,17 @@
+ #define FOTG210_RR_ID			BIT(21) /* 1 = B-device, 0 = A-device */
+ #define FOTG210_RR_CROLE		BIT(20) /* 1 = device, 0 = host */
+ 
++/* Bouffalo Lab BL808 PDS USB PHY and controller registers (base 0x2000e000) */
++#define BL808_PDS_USB_CTL		0x500
++#define BL808_PDS_USB_SW_RST_N		BIT(0)
++#define BL808_PDS_USB_EXT_SUSP_N	BIT(1)
++#define BL808_PDS_USB_IDDIG		BIT(5)
++
++#define BL808_PDS_USB_PHY_CTRL		0x504
++#define BL808_PDS_USB_PHY_PONRST	BIT(0)
++#define BL808_PDS_USB_PHY_XTLSEL_MASK	GENMASK(3, 2)
++#define BL808_PDS_PU_USB20_PSW		BIT(6)
++
+ /*
+  * Gemini-specific initialization function, only executed on the
+  * Gemini SoC using the global misc control register.
+@@ -124,6 +136,59 @@
+ 	dev_info(fotg->dev, "%s: %s VBUS\n", __func__, str_enable_disable(enable));
+ }
+ 
++static int fotg210_bl808_init(struct fotg210 *fotg, enum usb_dr_mode mode)
++{
++	struct device *dev = fotg->dev;
++	struct device_node *np = dev->of_node;
++	struct regmap *pds;
++	int ret;
++
++	pds = syscon_regmap_lookup_by_phandle(np, "bflb,pds");
++	if (IS_ERR(pds))
++		return dev_err_probe(dev, PTR_ERR(pds), "no bflb,pds syscon\n");
++
++	/* Select 40 MHz XTAL (XTLSEL = 0), power on VCC33A switch, release PONRST */
++	ret = regmap_update_bits(pds, BL808_PDS_USB_PHY_CTRL,
++				 BL808_PDS_USB_PHY_XTLSEL_MASK, 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(pds, BL808_PDS_USB_PHY_CTRL,
++				 BL808_PDS_PU_USB20_PSW,
++				 BL808_PDS_PU_USB20_PSW);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(pds, BL808_PDS_USB_PHY_CTRL,
++				 BL808_PDS_USB_PHY_PONRST,
++				 BL808_PDS_USB_PHY_PONRST);
++	if (ret)
++		return ret;
++	udelay(10);
++
++	/* Assert USB soft reset, release external suspend, wait for UCLK, deassert reset */
++	regmap_update_bits(pds, BL808_PDS_USB_CTL, BL808_PDS_USB_SW_RST_N, 0);
++	udelay(10);
++
++	regmap_update_bits(pds, BL808_PDS_USB_CTL,
++			   BL808_PDS_USB_EXT_SUSP_N, BL808_PDS_USB_EXT_SUSP_N);
++	msleep(3);
++
++	regmap_update_bits(pds, BL808_PDS_USB_CTL,
++			   BL808_PDS_USB_SW_RST_N, BL808_PDS_USB_SW_RST_N);
++	msleep(2);
++
++	/* Select B-device (peripheral) or A-device (host) role via IDDIG */
++	regmap_update_bits(pds, BL808_PDS_USB_CTL, BL808_PDS_USB_IDDIG,
++			   (mode == USB_DR_MODE_PERIPHERAL) ?
++			   BL808_PDS_USB_IDDIG : 0);
++	udelay(10);
++
++	dev_info(dev, "initialized BL808 USB PHY in %s mode\n",
++		 (mode == USB_DR_MODE_PERIPHERAL) ? "gadget" : "host");
++	return 0;
++}
++
+ static int fotg210_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -153,6 +218,12 @@
+ 			return ret;
+ 	}
+ 
++	if (of_device_is_compatible(dev->of_node, "bflb,bl808-usb")) {
++		ret = fotg210_bl808_init(fotg, mode);
++		if (ret)
++			return ret;
++	}
++
+ 	val = readl(fotg->base + FOTG210_RR);
+ 	if (mode == USB_DR_MODE_PERIPHERAL) {
+ 		if (!(val & FOTG210_RR_CROLE))
+@@ -182,6 +253,7 @@
+ 
+ #ifdef CONFIG_OF
+ static const struct of_device_id fotg210_of_match[] = {
++	{ .compatible = "bflb,bl808-usb" },
+ 	{ .compatible = "faraday,fotg200" },
+ 	{ .compatible = "faraday,fotg210" },
+ 	/* TODO: can we also handle FUSB220? */

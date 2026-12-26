@@ -1,0 +1,45 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] riscv: dts: ox64: protect console and dedicated board pins
+
+Claim the UART3 console pins GPIO16 (header pin 32) and GPIO17 (header
+pin 31), and reserve the unbonded, microSD card detect and SPI NOR pins.
+GPIO14/15 (header pins 1/2) remain available after boot.
+
+---
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+index 67eaacb..a8072b5 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -56,6 +56,23 @@
+ &pinctrl {
+ 	status = "okay";
+ 
++	/*
++	 * Not available as GPIO: 9-10 not bonded, 19 microSD card detect,
++	 * 34-39 onboard SPI NOR flash. GPIO14/15 (header pins 1/2) are used
++	 * for flashing at boot but remain available after boot.
++	 */
++	gpio-reserved-ranges = <9 2>, <19 1>, <34 6>;
++
++	/*
++	 * Console: GPIO16 TX = header pin 32, GPIO17 RX = header pin 31.
++	 * D0 already selects these before Linux starts. Claiming them makes
++	 * GPIO requests fail. Leave D0's electrical setup unchanged.
++	 */
++	console_pins: console-pins {
++		pins = "GPIO16", "GPIO17";
++		function = "mm_uart";
++	};
++
+ 	i2c2_pins: i2c2-pins {
+ 		pins = "GPIO6", "GPIO7";	/* SCL, SDA */
+ 		function = "i2c2";
+@@ -135,6 +152,8 @@
+ };
+ 
+ &uart0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&console_pins>;
+ 	status = "okay";
+ };
+ 
