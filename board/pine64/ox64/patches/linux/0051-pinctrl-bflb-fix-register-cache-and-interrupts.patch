@@ -1,0 +1,102 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] pinctrl: bflb: fix register caching and GPIO interrupts
+
+Do not cache registers that userspace also writes. Accept falling edge
+interrupts (mode 0), and limit the interrupt mode field to bits 19:16.
+Keep the interrupt parent arrays allocated for the lifetime of the GPIO
+chip, and allocate space for the interrupt group data during probe.
+
+---
+diff --git a/drivers/pinctrl/pinctrl-bflb.c b/drivers/pinctrl/pinctrl-bflb.c
+--- a/drivers/pinctrl/pinctrl-bflb.c
++++ b/drivers/pinctrl/pinctrl-bflb.c
+@@ -58,7 +58,7 @@ struct bflb_gpio_pinctrl {
+ #define REG_GPIOx_INT_MASK       BIT(22)
+ #define REG_GPIOx_INT_STAT       BIT(21)
+ #define REG_GPIOx_INT_CLR        BIT(20)
+-#define REG_GPIOx_INT_MODE_SET   GENMASK(29, 16)
++#define REG_GPIOx_INT_MODE_SET   GENMASK(19, 16)
+ #define REG_GPIOx_FUNC_SEL       GENMASK(12, 8)
+ #define REG_GPIOx_OE             BIT(6)
+ #define REG_GPIOx_PD             BIT(5)
+@@ -112,9 +112,9 @@ struct regmap_config regmap_config = {
+ 	.reg_bits = 32,
+ 	.val_bits = 32,
+ 	.reg_stride = 4,
+-	.cache_type = REGCACHE_FLAT,
++	/* Userspace and firmware also write these registers */
++	.cache_type = REGCACHE_NONE,
+ 	.max_register = 512 * sizeof(u32),
+-	.num_reg_defaults_raw = 512,
+ 	.use_relaxed_mmio = true,
+ 	.use_raw_spinlock = true,
+ };
+@@ -502,11 +502,12 @@ static int bflb_gpio_irq_set_type(struct irq_data *data, unsigned int type)
+ 	struct bflb_gpio_pinctrl *pctl =
+ 			gpiochip_get_data(irq_data_get_irq_chip_data(data));
+ 
+-	unsigned int irqtype = bflb_gpio_irq_type(type);
+-
+-	if (irqtype == 0)
++	/* Mode 0 is falling edge, so it cannot also mean "unsupported" */
++	if (!(type & IRQ_TYPE_SENSE_MASK))
+ 		return -EINVAL;
+ 
++	unsigned int irqtype = bflb_gpio_irq_type(type);
++
+ 	bflb_gpio_set_reg(pctl, data->hwirq, REG_GPIOx_INT_MODE_SET,
+ 		FIELD_PREP(REG_GPIOx_INT_MODE_SET, irqtype));
+ 
+@@ -614,21 +615,19 @@ static int bflb_gpio_register(struct bflb_gpio_pinctrl *pctl)
+ 
+ 		girq->parent_handler = bflb_gpio_irq_handler;
+ 
+-		girq->parents = kmalloc_array(girq->num_parents, sizeof(*girq->parents),
+-				GFP_KERNEL);
+-		irq_data = kmalloc_array(girq->num_parents, sizeof(*irq_data),
++		girq->parents = devm_kmalloc_array(pctl->dev, girq->num_parents,
++					   sizeof(*girq->parents), GFP_KERNEL);
++		irq_data = devm_kmalloc_array(pctl->dev, girq->num_parents, sizeof(*irq_data),
+ 				GFP_KERNEL);
+ 
+-		if (!girq->parents || !irq_data) {
+-			ret = -ENOMEM;
+-			goto out_free_irq_data;
+-		}
++		if (!girq->parents || !irq_data)
++			return -ENOMEM;
+ 
+ 		for (i = 0; i < girq->num_parents; i++) {
+ 			ret = platform_get_irq(to_platform_device(pctl->dev), i);
+ 
+ 			if (ret < 0)
+-				goto out_free_irq_data;
++				return ret;
+ 
+ 			girq->parents[i] = ret;
+ 			pctl->irqgrps[i] = i;
+@@ -641,13 +640,7 @@ static int bflb_gpio_register(struct bflb_gpio_pinctrl *pctl)
+ 		girq->handler = handle_level_irq;
+ 	}
+ 
+-	ret = devm_gpiochip_add_data(pctl->dev, &pctl->gpio_chip, pctl);
+-
+-out_free_irq_data:
+-	kfree(girq->parents);
+-	kfree(irq_data);
+-
+-	return ret;
++	return devm_gpiochip_add_data(pctl->dev, &pctl->gpio_chip, pctl);
+ }
+ 
+ static int bflb_gpio_pinctrl_probe(struct platform_device *pdev)
+@@ -667,7 +660,8 @@ static int bflb_gpio_pinctrl_probe(struct platform_device *pdev)
+ 			nirqs = res;
+ 	}
+ 
+-	pctl = devm_kzalloc(&pdev->dev, sizeof(*pctl), GFP_KERNEL);
++	pctl = devm_kzalloc(&pdev->dev, struct_size(pctl, irqgrps, nirqs),
++			    GFP_KERNEL);
+ 
+ 	if (!pctl)
+ 		return -ENOMEM;
