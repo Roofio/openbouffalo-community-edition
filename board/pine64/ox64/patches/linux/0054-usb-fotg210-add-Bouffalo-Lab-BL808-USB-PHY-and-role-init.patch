@@ -1,16 +1,17 @@
 From: Roofio <novaadage@gmail.com>
-Date: Thu, 24 Dec 2026 11:30:00 -0500
 Subject: [PATCH] usb: fotg210: add Bouffalo Lab BL808 USB PHY and role init
 
-The Bouffalo Lab BL808 SoC integrates a Faraday FOTG210 USB 2.0 OTG
-controller at 0x20072000 whose analog PHY power switch, reset, and
-IDDIG role-select line are controlled through the PDS register block
-(0x2000e500 / 0x2000e504).
+The BL808 USB controller is a Faraday FOTG210 derivative, but its PHY
+is not a generic PHY. It is powered up and brought out of reset through
+the PDS block (USB_CTL at 0x2000e500, USB_PHY_CTRL at 0x2000e504).
 
-Allow building USB_FOTG210 on SOC_BOUFFALOLAB and add a "bflb,bl808-usb"
-compatible hook in fotg210-core.c to power up the BL808 USB 2.0 PHY
-(40 MHz XTAL) and select peripheral or host mode via PDS_USB_CTL.IDDIG
-before probing the UDC or HCD sub-driver.
+Allow USB_FOTG210 to be built for SOC_BOUFFALOLAB, and add the PHY
+power-up sequence used by the Bouffalo SDK for "bflb,bl808-usb":
+select the 40 MHz crystal, power the USB 3.3 V switch, release the PHY
+power-on reset, pulse the USB software reset, release external suspend,
+and select the peripheral (B-device) or host (A-device) role through
+IDDIG. The PDS registers are reached through the "bflb,pds" syscon
+phandle.
 
 Signed-off-by: Roofio <novaadage@gmail.com>
 ---
