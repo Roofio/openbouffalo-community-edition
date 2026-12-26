@@ -1,0 +1,48 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] pinctrl: bflb: fix register caching and GPIO interrupts
+
+Do not cache registers that userspace also writes. Accept falling edge
+interrupts (mode 0), and limit the interrupt mode field to bits 19:16.
+
+---
+diff --git a/drivers/pinctrl/pinctrl-bflb.c b/drivers/pinctrl/pinctrl-bflb.c
+index c7ead3a..f40a7d6 100644
+--- a/drivers/pinctrl/pinctrl-bflb.c
++++ b/drivers/pinctrl/pinctrl-bflb.c
+@@ -58,7 +58,7 @@ struct bflb_gpio_pinctrl {
+ #define REG_GPIOx_INT_MASK       BIT(22)
+ #define REG_GPIOx_INT_STAT       BIT(21)
+ #define REG_GPIOx_INT_CLR        BIT(20)
+-#define REG_GPIOx_INT_MODE_SET   GENMASK(29, 16)
++#define REG_GPIOx_INT_MODE_SET   GENMASK(19, 16)
+ #define REG_GPIOx_FUNC_SEL       GENMASK(12, 8)
+ #define REG_GPIOx_OE             BIT(6)
+ #define REG_GPIOx_PD             BIT(5)
+@@ -112,9 +112,9 @@ struct regmap_config regmap_config = {
+ 	.reg_bits = 32,
+ 	.val_bits = 32,
+ 	.reg_stride = 4,
+-	.cache_type = REGCACHE_FLAT,
++	/* Userspace and firmware also write these registers */
++	.cache_type = REGCACHE_NONE,
+ 	.max_register = 512 * sizeof(u32),
+-	.num_reg_defaults_raw = 512,
+ 	.use_relaxed_mmio = true,
+ 	.use_raw_spinlock = true,
+ };
+@@ -502,11 +502,12 @@ static int bflb_gpio_irq_set_type(struct irq_data *data, unsigned int type)
+ 	struct bflb_gpio_pinctrl *pctl =
+ 			gpiochip_get_data(irq_data_get_irq_chip_data(data));
+ 
+-	unsigned int irqtype = bflb_gpio_irq_type(type);
+-
+-	if (irqtype == 0)
++	/* Mode 0 is falling edge, so it cannot also mean "unsupported" */
++	if (!(type & IRQ_TYPE_SENSE_MASK))
+ 		return -EINVAL;
+ 
++	unsigned int irqtype = bflb_gpio_irq_type(type);
++
+ 	bflb_gpio_set_reg(pctl, data->hwirq, REG_GPIOx_INT_MODE_SET,
+ 		FIELD_PREP(REG_GPIOx_INT_MODE_SET, irqtype));
+ 
