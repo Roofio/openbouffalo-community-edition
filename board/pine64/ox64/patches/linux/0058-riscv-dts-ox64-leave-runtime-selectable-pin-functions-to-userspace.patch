@@ -3,12 +3,14 @@ Subject: [PATCH] riscv: dts: ox64: leave runtime-selectable pin functions to use
 
 Remove the fixed pinctrl of I2C2, SPI1, PWM and the ADC so that ox64-pin
 can select and move their pins at runtime. /etc/ox64-pins.conf restores
-the boot defaults (I2C2 on GPIO6/7, SPI1 on GPIO29-31, PWM0 on
+the boot defaults (I2C2 on GPIO6/7, SPI1 on GPIO28-31, PWM0 on
 GPIO20-23, ADC on GPIO11/18).
 
-SPI1 keeps its GPIO chip select on GPIO28 (header pin 22): the SPI1
-driver cannot use the controller's own chip select, which the hardware
-releases whenever the FIFO runs empty.
+Also drop cs-gpios from SPI1 so GPIO28 (header pin 22) is not permanently
+claimed by gpiolib at boot. spi-bl808 still probes /dev/spidev1.0 with
+num_chipselect = 1; /etc/ox64-pins.conf routes GPIO28 to SPI1 hardware SS
+by default, while allowing ox64-pin to switch GPIO28 to emac or GPIO at
+runtime.
 
 Enable I2C3. The console claim on GPIO16/17, the reserved pins and
 USB-C serial are unchanged.
@@ -19,8 +21,8 @@ pins to Ethernet (function 8) at runtime; the boot default stays SPI1.
 
 ---
 diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
---- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts	2026-12-27 08:08:11.755835062 -0500
-+++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts	2026-12-27 08:08:13.655835676 -0500
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
 @@ -16,6 +16,7 @@
  		serial0 = &uart0;
  		serial1 = &uart1;
@@ -88,21 +90,22 @@ diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/
  	clock-frequency = <100000>;
  	status = "okay";
  };
-@@ -130,8 +96,12 @@
+@@ -130,9 +96,12 @@
   * SPI1 signal by GPIO number: % 4 == 0 CS, == 1 MOSI, == 2 MISO, == 3 SCLK.
   */
  &spi1 {
 -	pinctrl-names = "default";
 -	pinctrl-0 = <&spi1_pins>, <&spi1_miso_pin>;
+-	cs-gpios = <&pinctrl 28 GPIO_ACTIVE_LOW>;
 +	/*
-+	 * Only the chip select is held by the kernel: GPIO28, header pin 22.
-+	 * The SPI1 driver cannot use the controller's own chip select (the
-+	 * hardware releases it whenever the FIFO runs empty), so GPIO28 stays
-+	 * a GPIO chip select. To free GPIO28, move cs-gpios to another GPIO.
++	 * Leave GPIO28 (header pin 22) unclaimed by gpiolib so ox64-pin can
++	 * switch it between SPI1 hardware SS and Ethernet RMII at runtime.
++	 * For multi-transfer messages where hardware SS releases on FIFO drain,
++	 * userspace can drive any free GPIO as chip select.
 +	 */
- 	cs-gpios = <&pinctrl 28 GPIO_ACTIVE_LOW>;
  	status = "okay";
  
+ 	/*
 @@ -147,6 +117,11 @@
  	};
  };
@@ -144,3 +147,4 @@ diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bo
 -			pinctrl-0 = <&emac_pins>;
  			status = "disabled";
  		};
+ 

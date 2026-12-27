@@ -2,47 +2,67 @@ From: Roofio <novaadage@gmail.com>
 Subject: [PATCH] net: ethoc: do not report link up without a PHY
 
 With no PHY on MDIO, or with the MDIO pins not routed to the MAC, the
-PHY ID registers can read back as 0x0000. phylib rejects only IDs that
-are mostly ones, so an all-zero ID is accepted as a generic PHY. That
-PHY can report "Link is Up - 100Mbps/Full" from status bits that are
-not real. The stack then transmits, and with no RMII reference clock
-the transmit never completes, so NETDEV WATCHDOG repeats every second.
+PHY ID registers can read back as 0x0000, 0xffff, or a mix such as
+0x0000ffff. phylib rejects only IDs whose lower 29 bits are all ones, so
+0x00000000 and 0x0000ffff are accepted as generic PHYs. During
+mdiobus_register(), phylib then registers phantom PHYs across all 32
+MDIO addresses, and attaching one can report "Link is Up - 100Mbps/Full"
+from bogus status bits. The stack then transmits, and with no RMII
+reference clock the transmit never completes, so NETDEV WATCHDOG repeats
+every second.
 
-Treat a PHY ID of 0, like an ID of all ones, as no PHY. Do not attach
-such a PHY, and leave the carrier off. Keep the interface registered
-when no PHY is found at probe, because the Ethernet pins may be routed
-later by ox64-pin. Look for a real PHY again each time the interface is
-opened, and fail the open with -ENODEV if none answers.
+Disable automatic scanning in mdiobus_register() (phy_mask = ~0) so no
+phantom PHYs are created at probe. Reject any PHY ID that is 0, has
+0xffff in either halfword, has the lower 29 bits all ones, or whose
+MII_BMSR register reads as 0x0000 or 0xffff. Keep the interface
+registered with carrier off when no PHY is found at probe, because the
+Ethernet pins may be routed later by ox64-pin. Look for a real PHY again
+each time the interface is opened, and fail the open with -ENODEV if
+none answers.
 
---- a/drivers/net/ethernet/ethoc.c	2026-12-27 09:34:24.814051130 -0500
-+++ b/drivers/net/ethernet/ethoc.c	2026-12-27 09:35:27.951913402 -0500
-@@ -698,19 +698,85 @@
+--- a/drivers/net/ethernet/ethoc.c
++++ b/drivers/net/ethernet/ethoc.c
+@@ -698,19 +698,99 @@
  	phy_print_status(phydev);
  }
  
 -static int ethoc_mdio_probe(struct net_device *dev)
 +/*
 + * With no PHY on MDIO, or with the MDIO pins not routed to the MAC,
-+ * the ID registers read back as 0x0000 or 0xffff. phylib rejects only
-+ * IDs that are mostly ones, so an all-zero ID is taken as a generic PHY.
-+ * That PHY can report link up from status bits that are not real.
++ * the ID registers can read back as 0x0000, 0xffff, or 0x0000ffff.
++ * phylib rejects only IDs whose lower 29 bits are all ones, so those
++ * values are taken as a generic PHY that can report false link-up.
 + */
 +static bool ethoc_phy_id_valid(u32 id)
 +{
-+	return id != 0 && (id & 0x1fffffff) != 0x1fffffff;
++	u16 hi = id >> 16;
++	u16 lo = id & 0xffff;
++
++	if (id == 0 || (id & 0x1fffffff) == 0x1fffffff)
++		return false;
++	if (hi == 0xffff || lo == 0xffff)
++		return false;
++	return true;
 +}
 +
 +static int ethoc_read_phy_id(struct mii_bus *bus, int addr, u32 *id)
 +{
-+	int hi, lo;
++	int hi, lo, bmsr;
 +
 +	hi = ethoc_mdio_read(bus, addr, MII_PHYSID1);
 +	lo = ethoc_mdio_read(bus, addr, MII_PHYSID2);
 +	if (hi < 0 || lo < 0)
 +		return -ENODEV;
 +
-+	*id = ((u32)hi << 16) | (u16)lo;
-+	return ethoc_phy_id_valid(*id) ? 0 : -ENODEV;
++	*id = ((u32)(u16)hi << 16) | (u16)lo;
++	if (!ethoc_phy_id_valid(*id))
++		return -ENODEV;
++
++	bmsr = ethoc_mdio_read(bus, addr, MII_BMSR);
++	if (bmsr <= 0 || bmsr == 0xffff)
++		return -ENODEV;
++
++	return 0;
 +}
 +
 +static struct phy_device *ethoc_find_phy(struct net_device *dev)
@@ -108,7 +128,7 @@ opened, and fail the open with -ENODEV if none answers.
  
  	priv->old_duplex = -1;
  	priv->old_link = -1;
-@@ -718,9 +784,24 @@
+@@ -718,9 +796,24 @@
  	err = phy_connect_direct(dev, phy, ethoc_mdio_poll,
  				 PHY_INTERFACE_MODE_GMII);
  	if (err)
@@ -134,7 +154,7 @@ opened, and fail the open with -ENODEV if none answers.
  
  	return 0;
  }
-@@ -751,6 +832,16 @@
+@@ -751,6 +844,16 @@
  	priv->old_link = -1;
  	priv->old_duplex = -1;
  
@@ -151,7 +171,7 @@ opened, and fail the open with -ENODEV if none answers.
  	phy_start(dev->phydev);
  
  	if (netif_msg_ifup(priv)) {
-@@ -799,6 +890,9 @@
+@@ -799,6 +902,9 @@
  		phy = dev->phydev;
  	}
  
@@ -161,7 +181,16 @@ opened, and fail the open with -ENODEV if none answers.
  	return phy_mii_ioctl(phy, ifr, cmd);
  }
  
-@@ -1263,7 +1357,8 @@
+@@ -1209,6 +1315,8 @@
+ 	priv->mdio->read = ethoc_mdio_read;
+ 	priv->mdio->write = ethoc_mdio_write;
+ 	priv->mdio->priv = priv;
++	/* Scan via ethoc_find_phy() so floating MDIO lines do not add phantom PHYs. */
++	priv->mdio->phy_mask = ~0;
+ 
+ 	ret = mdiobus_register(priv->mdio);
+ 	if (ret) {
+@@ -1263,7 +1371,8 @@
  
  	if (netdev) {
  		netif_napi_del(&priv->napi);

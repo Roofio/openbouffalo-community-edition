@@ -91,7 +91,7 @@ static void describe(int gpio, char *out, size_t len)
 	}
 }
 
-static const char *error_text(int gpio)
+static const char *error_text(void)
 {
 	switch (errno) {
 	case EADDRINUSE:
@@ -99,9 +99,7 @@ static const char *error_text(int gpio)
 	case EPERM:
 		return "reserved pin (SD card, card detect, SPI NOR, console or unbonded)";
 	case EBUSY:
-		return gpio == 28 ?
-			"held by a driver (GPIO28 is the SPI1 chip select unless cs-gpios is moved)" :
-			"held by a Linux driver or another program";
+		return "held by a Linux driver or another program";
 	case ENODEV:
 		return "no Linux driver for that controller in this image";
 	default:
@@ -125,7 +123,7 @@ static int set(const char *pin, const char *name)
 		    (modes[i].mode == OUTPUT &&
 		     digitalWrite(gpio, name[3] == '1') < 0)) {
 			fprintf(stderr, "ox64-pin: GPIO%d %s: %s\n", gpio, name,
-				error_text(gpio));
+				error_text());
 			return -1;
 		}
 		return 0;
@@ -176,7 +174,7 @@ static int wait_edge(const char *pin, const char *edge, const char *timeout)
 	}
 	r = ox64WaitForEdge(gpio, mode, (int)ms);
 	if (r < 0) {
-		fprintf(stderr, "ox64-pin: GPIO%d wait: %s\n", gpio, error_text(gpio));
+		fprintf(stderr, "ox64-pin: GPIO%d wait: %s\n", gpio, error_text());
 		return 1;
 	}
 	if (r == 0) {
