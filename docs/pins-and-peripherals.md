@@ -8,6 +8,8 @@ and some `ox64-pin` commands use GPIO numbers.
 The GPIO pins use 3.3 V logic. Do not connect 5 V signals directly to them.
 Run the commands on the Ox64 as `root`.
 
+Hardware test results are collected in [Hardware verification](hardware-verification.md).
+
 ## 40-pin header
 
 The signal carried by a pin depends on its GPIO number. The I2C column applies
