@@ -1,0 +1,217 @@
+From a4ca149be1b4adcc80d86d5b49cf3de50d3d8543 Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 11:24:28 -0500
+Subject: [PATCH] clk: bl808-i2c: add MCU domain clocks for I2C0, I2C1, SPI0
+ and UART1
+
+---
+ drivers/clk/clk-bl808-i2c.c | 156 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 153 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/clk/clk-bl808-i2c.c b/drivers/clk/clk-bl808-i2c.c
+index 0222ff4..80c138a 100644
+--- a/drivers/clk/clk-bl808-i2c.c
++++ b/drivers/clk/clk-bl808-i2c.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Bouffalo Lab BL808 clock driver for the I2C and SPI controllers of the MM
+- * domain, which have their bits in the same registers
++ * and MCU domains, plus the MCU UART1 bus clock gate.
+  *
++ * MM domain (0x30007000, 0x30007010, 0x30007018):
+  *   xtal 40 MHz -\
+  *                 mux -+-> /1..256 -> gate -> I2C2
+  *   bus clock ---/     \-> /1..256 -> gate -> I2C3
+@@ -11,6 +12,17 @@
+  *                 mux ---> /1..256 -> gate -> SPI1
+  *   PLL 160 MHz -/
+  *
++ * MCU domain (GLB i2c_cfg0 0x20000180, spi_cfg0 0x200001b0, cgen_cfg1 0x20000584):
++ *   xtal 40 MHz -\
++ *                 mux -> /1..256 -> gate -+-> cgen bit 19 -> I2C0
++ *   bus clock ---/                        \-> cgen bit 25 -> I2C1
++ *
++ *   xtal 40 MHz -\
++ *                 mux -> /1..32  -> gate ---> cgen bit 18 -> SPI0
++ *   PLL 160 MHz -/
++ *
++ *   xtal 40 MHz ----------------------------> cgen bit 17 -> UART1
++ *
+  * The rates of the bus clock and the PLL depend on what the boot firmware has
+  * set up. The driver therefore always selects the crystal, and leaves the
+  * dividers at 1. This is fast enough for I2C, and allows 20 MHz for SPI.
+@@ -21,6 +33,7 @@
+ #include <linux/io.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/spinlock.h>
+ 
+@@ -31,6 +44,26 @@
+ #define BL808_REG_COUNT		2
+ #define BL808_CLK_COUNT		3
+ 
++/* MCU GLB i2c_cfg0 (0x20000180) */
++#define MCU_I2C_CLK_DIV_MASK	GENMASK(23, 16)
++#define MCU_I2C_CLK_EN_BIT	24
++#define MCU_I2C_CLK_EN		BIT(MCU_I2C_CLK_EN_BIT)
++#define MCU_I2C_CLK_SEL_XTAL	BIT(25)
++
++/* MCU GLB spi_cfg0 (0x200001b0) */
++#define MCU_SPI_CLK_DIV_MASK	GENMASK(4, 0)
++#define MCU_SPI_CLK_EN_BIT	8
++#define MCU_SPI_CLK_EN		BIT(MCU_SPI_CLK_EN_BIT)
++#define MCU_SPI_CLK_SEL_XTAL	BIT(9)
++
++/* MCU GLB cgen_cfg1 (0x20000584) */
++#define MCU_CGEN_UART1_BIT	17
++#define MCU_CGEN_SPI0_BIT	18
++#define MCU_CGEN_I2C0_BIT	19
++#define MCU_CGEN_I2C1_BIT	25
++
++#define BL808_MCU_CLK_COUNT	4
++
+ struct bl808_i2c_clk_desc {
+ 	const char *name;
+ 	u32 div_mask;
+@@ -51,7 +84,7 @@ struct bl808_i2c_clk {
+ 	struct clk_hw_onecell_data data;	/* must be last */
+ };
+ 
+-static int bl808_i2c_clk_probe(struct platform_device *pdev)
++static int bl808_mm_i2c_clk_probe(struct platform_device *pdev)
+ {
+ 	static const struct clk_parent_data parent = { .index = 0 };
+ 	void __iomem *sel_reg, *regs[BL808_REG_COUNT];
+@@ -113,8 +146,125 @@ static int bl808_i2c_clk_probe(struct platform_device *pdev)
+ 					   &priv->data);
+ }
+ 
++static int bl808_mcu_i2c_clk_probe(struct platform_device *pdev)
++{
++	static const struct clk_parent_data xtal = { .index = 0 };
++	struct clk_parent_data i2c_parent = {}, spi_parent = {};
++	void __iomem *i2c_cfg0, *spi_cfg0, *cgen_cfg1;
++	struct device *dev = &pdev->dev;
++	struct bl808_i2c_clk *priv;
++	struct clk_hw *i2c_hw, *spi_hw, *hw;
++	u32 val;
++
++	priv = devm_kzalloc(dev, struct_size(priv, data.hws, BL808_MCU_CLK_COUNT),
++			    GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	spin_lock_init(&priv->lock);
++	priv->data.num = BL808_MCU_CLK_COUNT;
++
++	i2c_cfg0 = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i2c_cfg0))
++		return PTR_ERR(i2c_cfg0);
++
++	spi_cfg0 = devm_platform_ioremap_resource(pdev, 1);
++	if (IS_ERR(spi_cfg0))
++		return PTR_ERR(spi_cfg0);
++
++	cgen_cfg1 = devm_platform_ioremap_resource(pdev, 2);
++	if (IS_ERR(cgen_cfg1))
++		return PTR_ERR(cgen_cfg1);
++
++	/* Switch I2C0/I2C1 functional clock to 40 MHz XTAL / 1 while gated off */
++	val = readl(i2c_cfg0);
++	val &= ~MCU_I2C_CLK_EN;
++	writel(val, i2c_cfg0);
++	val &= ~MCU_I2C_CLK_DIV_MASK;
++	val |= MCU_I2C_CLK_SEL_XTAL;
++	writel(val, i2c_cfg0);
++
++	/* Switch SPI0 functional clock to 40 MHz XTAL / 1 while gated off */
++	val = readl(spi_cfg0);
++	val &= ~MCU_SPI_CLK_EN;
++	writel(val, spi_cfg0);
++	val &= ~MCU_SPI_CLK_DIV_MASK;
++	val |= MCU_SPI_CLK_SEL_XTAL;
++	writel(val, spi_cfg0);
++
++	i2c_hw = devm_clk_hw_register_gate_parent_data(dev, "mcu_i2c", &xtal, 0,
++						       i2c_cfg0,
++						       MCU_I2C_CLK_EN_BIT, 0,
++						       &priv->lock);
++	if (IS_ERR(i2c_hw))
++		return dev_err_probe(dev, PTR_ERR(i2c_hw),
++				     "failed to register mcu_i2c\n");
++
++	spi_hw = devm_clk_hw_register_gate_parent_data(dev, "mcu_spi", &xtal, 0,
++						       spi_cfg0,
++						       MCU_SPI_CLK_EN_BIT, 0,
++						       &priv->lock);
++	if (IS_ERR(spi_hw))
++		return dev_err_probe(dev, PTR_ERR(spi_hw),
++				     "failed to register mcu_spi\n");
++
++	i2c_parent.hw = i2c_hw;
++	spi_parent.hw = spi_hw;
++
++	hw = devm_clk_hw_register_gate_parent_data(dev, "mcu_i2c0", &i2c_parent,
++						   0, cgen_cfg1,
++						   MCU_CGEN_I2C0_BIT, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register mcu_i2c0\n");
++	priv->data.hws[0] = hw;
++
++	hw = devm_clk_hw_register_gate_parent_data(dev, "mcu_i2c1", &i2c_parent,
++						   0, cgen_cfg1,
++						   MCU_CGEN_I2C1_BIT, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register mcu_i2c1\n");
++	priv->data.hws[1] = hw;
++
++	hw = devm_clk_hw_register_gate_parent_data(dev, "mcu_spi0", &spi_parent,
++						   0, cgen_cfg1,
++						   MCU_CGEN_SPI0_BIT, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register mcu_spi0\n");
++	priv->data.hws[2] = hw;
++
++	hw = devm_clk_hw_register_gate_parent_data(dev, "mcu_uart1", &xtal, 0,
++						   cgen_cfg1,
++						   MCU_CGEN_UART1_BIT, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register mcu_uart1\n");
++	priv->data.hws[3] = hw;
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
++					   &priv->data);
++}
++
++static int bl808_i2c_clk_probe(struct platform_device *pdev)
++{
++	int (*probe_fn)(struct platform_device *);
++
++	probe_fn = of_device_get_match_data(&pdev->dev);
++	if (!probe_fn)
++		return -EINVAL;
++
++	return probe_fn(pdev);
++}
++
+ static const struct of_device_id bl808_i2c_clk_of_match[] = {
+-	{ .compatible = "bflb,bl808-mm-i2c-clk" },
++	{ .compatible = "bflb,bl808-mm-i2c-clk", .data = bl808_mm_i2c_clk_probe },
++	{ .compatible = "bflb,bl808-mcu-i2c-clk", .data = bl808_mcu_i2c_clk_probe },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, bl808_i2c_clk_of_match);
+-- 
+2.43.0
+
