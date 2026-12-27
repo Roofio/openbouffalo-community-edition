@@ -1,4 +1,4 @@
-From 68e9ba99433461ef91f13c99813550531b898a46 Mon Sep 17 00:00:00 2001
+From b9032cb458b684aed1ab125be686819c8c98c4c8 Mon Sep 17 00:00:00 2001
 From: Roofio <novaadage@gmail.com>
 Date: Sun, 27 Dec 2026 12:12:04 -0500
 Subject: [PATCH 65/66] ASoC: add Bouffalo Lab BL808 I2S and PDM driver
@@ -6,8 +6,8 @@ Subject: [PATCH 65/66] ASoC: add Bouffalo Lab BL808 I2S and PDM driver
 ---
  sound/soc/Kconfig       |   9 +
  sound/soc/Makefile      |   3 +
- sound/soc/bl808-audio.c | 591 ++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 603 insertions(+)
+ sound/soc/bl808-audio.c | 602 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 614 insertions(+)
  create mode 100644 sound/soc/bl808-audio.c
 
 diff --git a/sound/soc/Kconfig b/sound/soc/Kconfig
@@ -42,10 +42,10 @@ index 462322c..df84c28 100644
 +obj-$(CONFIG_SND_SOC_BL808) += snd-soc-bl808-audio.o
 diff --git a/sound/soc/bl808-audio.c b/sound/soc/bl808-audio.c
 new file mode 100644
-index 0000000..ad1fcf4
+index 0000000..0fa6806
 --- /dev/null
 +++ b/sound/soc/bl808-audio.c
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,602 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Bouffalo Lab BL808 I2S and PDM audio, using interrupt-driven FIFO transfers.
@@ -389,10 +389,21 @@ index 0000000..ad1fcf4
 +	.fifo_size = I2S_FIFO_DEPTH * 4,
 +};
 +
++/*
++ * snd_soc_register_card() stores the card in the device's driver data.
++ * Both I2S and PDM embed that card in struct bl808_audio.
++ */
++static struct bl808_audio *bl808_audio_from_dev(struct device *dev)
++{
++	struct snd_soc_card *card = dev_get_drvdata(dev);
++
++	return container_of(card, struct bl808_audio, card);
++}
++
 +static int bl808_pcm_open(struct snd_soc_component *component,
 +			  struct snd_pcm_substream *substream)
 +{
-+	struct bl808_audio *au = snd_soc_component_get_drvdata(component);
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
 +	struct bl808_audio_stream *s = &au->stream[substream->stream];
 +
 +	snd_soc_set_runtime_hwparams(substream, &bl808_pcm_hw);
@@ -403,7 +414,7 @@ index 0000000..ad1fcf4
 +static int bl808_pcm_close(struct snd_soc_component *component,
 +			   struct snd_pcm_substream *substream)
 +{
-+	struct bl808_audio *au = snd_soc_component_get_drvdata(component);
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
 +	struct bl808_audio_stream *s = &au->stream[substream->stream];
 +	unsigned long flags;
 +
@@ -420,7 +431,7 @@ index 0000000..ad1fcf4
 +			       struct snd_pcm_substream *substream,
 +			       struct snd_pcm_hw_params *params)
 +{
-+	struct bl808_audio *au = snd_soc_component_get_drvdata(component);
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
 +	struct bl808_audio_stream *s = &au->stream[substream->stream];
 +	struct bl808_audio_stream *other = &au->stream[!substream->stream];
 +	unsigned long flags;
@@ -440,7 +451,7 @@ index 0000000..ad1fcf4
 +static int bl808_pcm_prepare(struct snd_soc_component *component,
 +			     struct snd_pcm_substream *substream)
 +{
-+	struct bl808_audio *au = snd_soc_component_get_drvdata(component);
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
 +	struct bl808_audio_stream *s = &au->stream[substream->stream];
 +	unsigned long flags;
 +
@@ -454,7 +465,7 @@ index 0000000..ad1fcf4
 +static int bl808_pcm_trigger(struct snd_soc_component *component,
 +			     struct snd_pcm_substream *substream, int cmd)
 +{
-+	struct bl808_audio *au = snd_soc_component_get_drvdata(component);
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
 +	struct bl808_audio_stream *s = &au->stream[substream->stream];
 +	struct bl808_audio_stream *other = &au->stream[!substream->stream];
 +	unsigned long flags;
@@ -485,7 +496,7 @@ index 0000000..ad1fcf4
 +static snd_pcm_uframes_t bl808_pcm_pointer(struct snd_soc_component *component,
 +					   struct snd_pcm_substream *substream)
 +{
-+	struct bl808_audio *au = snd_soc_component_get_drvdata(component);
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
 +
 +	return READ_ONCE(au->stream[substream->stream].pos);
 +}
@@ -608,7 +619,7 @@ index 0000000..ad1fcf4
 +
 +static void bl808_audio_remove(struct platform_device *pdev)
 +{
-+	struct bl808_audio *au = platform_get_drvdata(pdev);
++	struct bl808_audio *au = bl808_audio_from_dev(&pdev->dev);
 +	unsigned long flags;
 +
 +	spin_lock_irqsave(&au->lock, flags);

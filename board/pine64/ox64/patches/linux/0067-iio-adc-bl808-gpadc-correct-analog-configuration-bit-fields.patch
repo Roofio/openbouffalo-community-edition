@@ -1,0 +1,40 @@
+From 98e278f976baef89ce7dd1c57d6e70051e4aa8c1 Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 12:44:32 -0500
+Subject: [PATCH] iio: adc: bl808-gpadc: correct analog configuration bit
+ fields
+
+The delay field in gpadc_reg_config2 overlapped the PGA1 gain field,
+changing the intended unity gain. The supply selection fields in
+gpadc_reg_config1 were also shifted by one bit, enabling dither and
+selecting the wrong supply voltages.
+
+Use the bit positions defined by Bouffalo's BL808 SDK.
+---
+ drivers/iio/adc/bl808-gpadc.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/iio/adc/bl808-gpadc.c b/drivers/iio/adc/bl808-gpadc.c
+index 415b245..495552a 100644
+--- a/drivers/iio/adc/bl808-gpadc.c
++++ b/drivers/iio/adc/bl808-gpadc.c
+@@ -45,8 +45,8 @@
+ #define BL808_GPADC_CONT_CONV_EN	BIT(1)
+ #define BL808_GPADC_RES_SEL		GENMASK(4, 2)
+ #define BL808_GPADC_CLK_DIV_RATIO	GENMASK(20, 18)
+-#define BL808_GPADC_V11_SEL		GENMASK(27, 26)
+-#define BL808_GPADC_V18_SEL		GENMASK(29, 28)
++#define BL808_GPADC_V11_SEL		GENMASK(28, 27)
++#define BL808_GPADC_V18_SEL		GENMASK(30, 29)
+ #define BL808_GPADC_SCAN_EN		BIT(25)
+ 
+ #define BL808_AON_GPADC_CONFIG2		0x914
+@@ -59,7 +59,7 @@
+ #define BL808_GPADC_PGA_EN		BIT(13)
+ #define BL808_GPADC_PGA_VCMI_EN		BIT(14)
+ #define BL808_GPADC_CHOP_MODE		GENMASK(16, 15)
+-#define BL808_GPADC_DLY_SEL		GENMASK(28, 26)
++#define BL808_GPADC_DLY_SEL		GENMASK(30, 28)
+ #define BL808_GPADC_PGA1_GAIN		GENMASK(27, 25)
+ #define BL808_GPADC_PGA2_GAIN		GENMASK(24, 22)
+ 
