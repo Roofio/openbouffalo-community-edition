@@ -158,10 +158,13 @@ and contains commented examples for the optional peripherals.
 
 ## libox64pin C API
 
+For Python and the additional C functions for PWM, ADC, and DAC, see the
+[Python and C SDK](python-and-c-sdk.md).
+
 The header is
 [`package/ox64-pin/src/ox64_pin.h`](../package/ox64-pin/src/ox64_pin.h).
-Buildroot installs it and the static library `libox64pin.a` into the staging
-directory. The library requires root access.
+Buildroot installs it, `libox64pin.a`, `libox64pin.so`, and
+`ox64-pin.pc` into the staging directory. The library requires root access.
 
 **Every pin argument in the C API is a BL808 GPIO number.**
 

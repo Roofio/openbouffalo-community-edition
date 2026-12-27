@@ -69,4 +69,34 @@ int detachInterrupt(int gpio);
  */
 int ox64WaitForEdge(int gpio, int mode, int timeout_ms);
 
+/* ---- Header pins, ADC, PWM and DAC ---- */
+
+/* Convert between 40-pin header numbers and BL808 GPIO numbers. */
+int ox64HeaderPinToGpio(int header_pin);
+int ox64GpioToHeaderPin(int gpio);
+
+int ox64GpioToAdcChannel(int gpio);
+/* Switch the pin to analog input and read 0..4095, or millivolts. */
+int analogRead(int gpio);
+int analogReadMillivolts(int gpio);
+
+/* Bank 0: PWM channels 0..3. Bank 1: PWM channels 4..7.
+ * Channels in the same bank must use the same frequency. */
+int ox64GpioToPwmChannel(int gpio, int bank);
+int ox64PwmSet(int gpio, unsigned int freq_hz, double duty_percent);
+int ox64PwmSetBank(int gpio, int bank, unsigned int freq_hz, double duty_percent);
+/* Bank 0, 1 kHz, duty 0..255. */
+int analogWrite(int gpio, int duty_0_to_255);
+/* Disable and unexport the pin's PWM channel, then make the pin an input. */
+int ox64PwmStop(int gpio);
+
+/* DAC on header pin 29 (GPIO11). Values are clamped to 0..1023
+ * (200..1800 mV). */
+int dacWrite(int value_0_to_1023);
+int dacWriteMillivolts(int mv);
+int dacOff(void);
+
+/* Read a GPIO, including an input with an attached interrupt. */
+int ox64ReadInput(int gpio);
+
 #endif

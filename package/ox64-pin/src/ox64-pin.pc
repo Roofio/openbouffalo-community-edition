@@ -1,0 +1,9 @@
+prefix=/usr
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: ox64-pin
+Description: GPIO, PWM, ADC and DAC library for the Pine64 Ox64
+Version: 1.0
+Libs: -L${libdir} -lox64pin -pthread
+Cflags: -I${includedir}
