@@ -1,0 +1,6 @@
+config BR2_PACKAGE_OX64_PIN
+	bool "ox64-pin"
+	help
+	  Runtime pin function selection for the Ox64: the ox64-pin tool,
+	  the pinMode() and attachInterrupt() C library, and
+	  /etc/ox64-pins.conf.

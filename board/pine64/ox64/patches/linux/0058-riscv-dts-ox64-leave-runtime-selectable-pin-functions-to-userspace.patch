@@ -1,0 +1,131 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] riscv: dts: ox64: leave runtime-selectable pin functions to userspace
+
+Remove the fixed pinctrl of I2C2, SPI1, PWM and the ADC so that ox64-pin
+can select and move their pins at runtime. /etc/ox64-pins.conf restores
+the boot defaults (I2C2 on GPIO6/7, SPI1 on GPIO29-31, PWM0 on
+GPIO20-23, ADC on GPIO11/18).
+
+SPI1 keeps its GPIO chip select on GPIO28 (header pin 22): the SPI1
+driver cannot use the controller's own chip select, which the hardware
+releases whenever the FIFO runs empty.
+
+Enable I2C3. The console claim on GPIO16/17, the reserved pins, USB-C
+serial and Ethernet are unchanged.
+
+---
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts	2026-12-27 08:08:11.755835062 -0500
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts	2026-12-27 08:08:13.655835676 -0500
+@@ -16,6 +16,7 @@
+ 		serial0 = &uart0;
+ 		serial1 = &uart1;
+ 		i2c2 = &i2c2;
++		i2c3 = &i2c3;
+ 		spi1 = &spi1;
+ 	};
+ 
+@@ -73,53 +74,18 @@
+ 		function = "mm_uart";
+ 	};
+ 
+-	i2c2_pins: i2c2-pins {
+-		pins = "GPIO6", "GPIO7";	/* SCL, SDA */
+-		function = "i2c2";
+-		bias-pull-up;
+-		input-enable;
+-		input-schmitt-enable;
+-	};
+-
+-	spi1_pins: spi1-pins {
+-		pins = "GPIO29", "GPIO31";	/* MOSI, SCLK */
+-		function = "spi1";
+-		bias-disable;
+-		input-enable;
+-	};
+-
+-	/* Reads as ones if nothing is connected */
+-	spi1_miso_pin: spi1-miso-pin {
+-		pins = "GPIO30";
+-		function = "spi1";
+-		bias-pull-up;
+-		input-enable;
+-		input-schmitt-enable;
+-	};
+-
+-	/* PWM0 channels 0-3 on GPIO20-GPIO23 */
+-	pwm0_pins: pwm0-pins {
+-		pins = "GPIO20", "GPIO21", "GPIO22", "GPIO23";
+-		function = "pwm0";
+-		bias-disable;
+-	};
+-
+-	/* ADC channels 3 and 9 on GPIO11 and GPIO18 */
+-	gpadc_pins: gpadc-pins {
+-		pins = "GPIO11", "GPIO18";
+-		function = "analog";
+-		bias-disable;
+-	};
+ };
+ 
+ &i2c_clk {
+ 	status = "okay";
+ };
+ 
+-/* Ox64 40-pin header: GPIO6 = Pin 27 (SCL), GPIO7 = Pin 26 (SDA) */
++/*
++ * I2C2, SPI1, PWM and ADC have no fixed pins: /etc/ox64-pins.conf (ox64-pin)
++ * selects them at boot, and they can be moved at runtime.
++ * I2C2 default: GPIO6 = header pin 27 (SCL), GPIO7 = header pin 26 (SDA).
++ */
+ &i2c2 {
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&i2c2_pins>;
+ 	clock-frequency = <100000>;
+ 	status = "okay";
+ };
+@@ -130,8 +96,12 @@
+  * SPI1 signal by GPIO number: % 4 == 0 CS, == 1 MOSI, == 2 MISO, == 3 SCLK.
+  */
+ &spi1 {
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&spi1_pins>, <&spi1_miso_pin>;
++	/*
++	 * Only the chip select is held by the kernel: GPIO28, header pin 22.
++	 * The SPI1 driver cannot use the controller's own chip select (the
++	 * hardware releases it whenever the FIFO runs empty), so GPIO28 stays
++	 * a GPIO chip select. To free GPIO28, move cs-gpios to another GPIO.
++	 */
+ 	cs-gpios = <&pinctrl 28 GPIO_ACTIVE_LOW>;
+ 	status = "okay";
+ 
+@@ -147,6 +117,11 @@
+ 	};
+ };
+ 
++&i2c3 {
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
+ &seceng {
+ 	status = "okay";
+ };
+@@ -181,8 +156,6 @@
+  * GPIO22 = Pin 15 (PWM0 CH2), GPIO23 = Pin 14 (PWM0 CH3).
+  */
+ &pwm {
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&pwm0_pins>;
+ 	status = "okay";
+ };
+ 
+@@ -192,8 +165,6 @@
+  * card detect line, and header Pin 3 is GND.
+  */
+ &gpadc {
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&gpadc_pins>;
+ 	status = "okay";
+ };
+ 

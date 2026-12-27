@@ -1,0 +1,681 @@
+#define _GNU_SOURCE
+#include "ox64_pin.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/gpio.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define GPIO_COUNT 46
+#define GLB_BASE 0x20000000UL
+#define GLB_MAP_SIZE 0x1000UL
+#define GPIO_CFG0 0x8C4
+#define UART_CFG1 0x154
+#define UART_CFG2 0x158
+
+#define CFG_IE    (1U << 0)
+#define CFG_SMT   (1U << 1)
+#define CFG_PU    (1U << 4)
+#define CFG_PD    (1U << 5)
+#define CFG_OE    (1U << 6)
+#define CFG_FUNC  (0x1fU << 8)
+#define CFG_MODE  (3U << 30)
+
+#define FUNC_SPI0    1
+#define FUNC_I2S     3
+#define FUNC_PDM     4
+#define FUNC_I2C0    5
+#define FUNC_I2C1    6
+#define FUNC_UART    7
+#define FUNC_ANALOG  10
+#define FUNC_GPIO    11
+#define FUNC_PWM0    16
+#define FUNC_PWM1    17
+#define FUNC_SPI1    18
+#define FUNC_I2C2    19
+#define FUNC_I2C3    20
+#define FUNC_JTAG_LP 25
+#define FUNC_JTAG_M0 26
+#define FUNC_JTAG_D0 27
+
+#include "table.inc"
+
+static int chip_fd = -1;
+static int mem_fd = -1;
+static volatile uint32_t *glb;
+static int line_fd[GPIO_COUNT];
+
+/* Interrupts (item I) */
+struct irq_slot {
+	int fd;
+	int mode;
+	void (*callback)(int gpio, int edge, void *arg);
+	void *arg;
+};
+static struct irq_slot irq[GPIO_COUNT];
+static pthread_mutex_t irq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t irq_thread;
+static int irq_thread_running;
+static int irq_wake[2] = { -1, -1 };
+
+/*
+ * Never touched: SD card (0-5), unbonded (9-10), console (16-17),
+ * card detect (19), SPI NOR (34-39). GPIO14/15 (header pins 1/2) are only
+ * used for flashing at boot and can be selected afterwards.
+ */
+static int reserved(int gpio)
+{
+	return gpio <= 5 || gpio == 9 || gpio == 10 || gpio == 16 ||
+	       gpio == 17 || gpio == 19 || (gpio >= 34 && gpio <= 39);
+}
+
+static int has_adc(int gpio)
+{
+	return gpio == 6 || gpio == 11 || gpio == 12 || gpio == 13 ||
+	       gpio == 18 || gpio == 40;
+}
+
+static int find_chip(void)
+{
+	char path[32];
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		struct gpiochip_info info;
+		int fd;
+
+		snprintf(path, sizeof(path), "/dev/gpiochip%d", i);
+		fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		memset(&info, 0, sizeof(info));
+		if (ioctl(fd, GPIO_GET_CHIPINFO_IOCTL, &info) == 0 &&
+		    info.lines == GPIO_COUNT)
+			return fd;
+		close(fd);
+	}
+	errno = ENODEV;
+	return -1;
+}
+
+int ox64PinBegin(void)
+{
+	void *map;
+	int i;
+
+	if (glb)
+		return 0;
+
+	for (i = 0; i < GPIO_COUNT; i++) {
+		line_fd[i] = -1;
+		irq[i].fd = -1;
+	}
+
+	chip_fd = find_chip();
+	if (chip_fd < 0)
+		return -1;
+
+	mem_fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+	if (mem_fd < 0)
+		goto fail;
+
+	map = mmap(NULL, GLB_MAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED,
+		   mem_fd, GLB_BASE);
+	if (map == MAP_FAILED)
+		goto fail;
+	glb = map;
+	return 0;
+
+fail:
+	if (mem_fd >= 0)
+		close(mem_fd);
+	close(chip_fd);
+	mem_fd = chip_fd = -1;
+	return -1;
+}
+
+static void release_line(int gpio)
+{
+	if (line_fd[gpio] >= 0) {
+		close(line_fd[gpio]);
+		line_fd[gpio] = -1;
+	}
+}
+
+void ox64PinEnd(void)
+{
+	int i;
+
+	if (!glb)
+		return;
+	for (i = 0; i < GPIO_COUNT; i++) {
+		detachInterrupt(i);
+		release_line(i);
+	}
+	munmap((void *)glb, GLB_MAP_SIZE);
+	close(mem_fd);
+	close(chip_fd);
+	glb = NULL;
+	mem_fd = chip_fd = -1;
+}
+
+#define PIN_CFG(gpio) glb[GPIO_CFG0 / 4 + (gpio)]
+
+static unsigned pin_func(int gpio)
+{
+	return (PIN_CFG(gpio) & CFG_FUNC) >> 8;
+}
+
+static unsigned uart_reg(int gpio)
+{
+	return ((gpio % 12) < 8 ? UART_CFG1 : UART_CFG2) / 4;
+}
+
+static unsigned uart_shift(int gpio)
+{
+	return ((gpio % 12) % 8) * 4;
+}
+
+static int uart_sig_of(int gpio)
+{
+	return (int)((glb[uart_reg(gpio)] >> uart_shift(gpio)) & 0xf);
+}
+
+int ox64PinFunction(int gpio, int *uart_sig)
+{
+	int func;
+
+	if (gpio < 0 || gpio >= GPIO_COUNT) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (ox64PinBegin() < 0)
+		return -1;
+	func = (int)pin_func(gpio);
+	if (uart_sig)
+		*uart_sig = func == FUNC_UART ? uart_sig_of(gpio) : -1;
+	return func;
+}
+
+/*
+ * The request is also the kernel's ownership check: it fails with EBUSY if a
+ * driver or another program holds the pin.
+ */
+static int request_line(int gpio, uint64_t flags)
+{
+	struct gpio_v2_line_request req;
+
+	memset(&req, 0, sizeof(req));
+	req.offsets[0] = (uint32_t)gpio;
+	req.num_lines = 1;
+	snprintf(req.consumer, sizeof(req.consumer), "ox64-pin");
+	req.config.flags = flags;
+	if (ioctl(chip_fd, GPIO_V2_GET_LINE_IOCTL, &req) < 0)
+		return -1;
+	return req.fd;
+}
+
+static int mode_function(int mode, unsigned *func, int *sig)
+{
+	*sig = -1;
+	switch (mode) {
+	case PIN_SPI0: *func = FUNC_SPI0; return 0;
+	case PIN_I2S: *func = FUNC_I2S; return 0;
+	case PIN_PDM: *func = FUNC_PDM; return 0;
+	case PIN_ANALOG: *func = FUNC_ANALOG; return 0;
+	case PIN_PWM0: *func = FUNC_PWM0; return 0;
+	case PIN_PWM1: *func = FUNC_PWM1; return 0;
+	case PIN_SPI1: *func = FUNC_SPI1; return 0;
+	case PIN_I2C0: *func = FUNC_I2C0; return 0;
+	case PIN_I2C1: *func = FUNC_I2C1; return 0;
+	case PIN_I2C2: *func = FUNC_I2C2; return 0;
+	case PIN_I2C3: *func = FUNC_I2C3; return 0;
+	case PIN_JTAG_LP: *func = FUNC_JTAG_LP; return 0;
+	case PIN_JTAG_M0: *func = FUNC_JTAG_M0; return 0;
+	case PIN_JTAG_D0: *func = FUNC_JTAG_D0; return 0;
+	case PIN_UART0_RTS: case PIN_UART0_CTS:
+	case PIN_UART0_TX: case PIN_UART0_RX:
+	case PIN_UART1_RTS: case PIN_UART1_CTS:
+	case PIN_UART1_TX: case PIN_UART1_RX:
+	case PIN_UART2_RTS: case PIN_UART2_CTS:
+	case PIN_UART2_TX: case PIN_UART2_RX:
+		*func = FUNC_UART;
+		*sig = mode - PIN_UART0_RTS;
+		return 0;
+	case PIN_DAC:
+		/* GPDAC output is not a plain pin mux; left to issue K. */
+		errno = ENODEV;
+		return -1;
+	case PIN_SDH: case PIN_FLASH: case PIN_EMAC:
+	case PIN_CAM: case PIN_MM_UART:
+		errno = ENODEV;
+		return -1;
+	default:
+		errno = EINVAL;
+		return -1;
+	}
+}
+
+static int is_i2c(unsigned func)
+{
+	return func == FUNC_I2C0 || func == FUNC_I2C1 ||
+	       func == FUNC_I2C2 || func == FUNC_I2C3;
+}
+
+static int is_jtag(unsigned func)
+{
+	return func >= FUNC_JTAG_LP && func <= FUNC_JTAG_D0;
+}
+
+/*
+ * UART slots 2 and 3: GPIO14/15 (header pins 1/2) share uart_sig slots with
+ * GPIO26/27. After boot M0 still routes GPIO14/15 to UART0 for its log, so
+ * the reference library refused 26/27 for UART. Instead, take GPIO14 or
+ * GPIO15 off function 7 when it is the only thing in the way.
+ */
+static int flash_uart_partner(int gpio)
+{
+	int slot = gpio % 12;
+
+	if (gpio == 14 || gpio == 15)
+		return -1;
+	if (slot == 2 && pin_func(14) == FUNC_UART)
+		return 14;
+	if (slot == 3 && pin_func(15) == FUNC_UART)
+		return 15;
+	return -1;
+}
+
+/* Would selecting this collide with what another pin is already doing? */
+static int conflicts(int gpio, unsigned func, int sig, int ignore)
+{
+	int other;
+
+	for (other = 0; other < GPIO_COUNT; other++) {
+		unsigned other_func = pin_func(other);
+		int other_sig;
+
+		if (other == gpio || other == ignore)
+			continue;
+		/* Even GPIO is SCL, odd is SDA */
+		if (is_i2c(func) && other_func == func && other % 2 == gpio % 2)
+			return 1;
+		/* GPIO % 4 == 2 is MISO, the only SPI input */
+		if ((func == FUNC_SPI0 || func == FUNC_SPI1) &&
+		    other_func == func && gpio % 4 == 2 && other % 4 == 2)
+			return 1;
+		/* Shared uart_sig slot, or the same signal on two pins */
+		if (func == FUNC_UART && other_func == FUNC_UART) {
+			other_sig = uart_sig_of(other);
+			if (other % 12 == gpio % 12 || other_sig == sig)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+static void warn_flash_pins(int gpio, int driving)
+{
+	if ((gpio == 14 || gpio == 15) && driving)
+		fprintf(stderr,
+			"ox64-pin: warning: GPIO%d is header pin %d, used for flashing; "
+			"a serial adapter on header pins 1/2 may be driving the same wire\n",
+			gpio, gpio == 14 ? 1 : 2);
+}
+
+/* Does this peripheral mode drive the pin? */
+static int peripheral_drives(unsigned func, int gpio, int sig)
+{
+	if (func == FUNC_ANALOG)
+		return 0;
+	if (func == FUNC_UART)
+		return sig % 4 == 0 || sig % 4 == 2;	/* RTS, TX */
+	if (func == FUNC_SPI0 || func == FUNC_SPI1)
+		return gpio % 4 != 2;			/* not MISO */
+	if (func == FUNC_I2S)
+		return gpio % 4 != 2;			/* not DI */
+	if (is_jtag(func))
+		return gpio % 4 == 3;			/* TDO */
+	return 1;	/* I2C, PWM, PDM: may drive */
+}
+
+int pinMode(int gpio, int mode)
+{
+	uint32_t cfg, flags = 0;
+	unsigned func;
+	int sig, fd, partner = -1;
+
+	if (gpio < 0 || gpio >= GPIO_COUNT || supported[gpio] == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (reserved(gpio)) {
+		errno = EPERM;
+		return -1;
+	}
+	if (ox64PinBegin() < 0)
+		return -1;
+
+	if (mode >= INPUT && mode <= INPUT_PULLDOWN) {
+		uint64_t f = GPIO_V2_LINE_FLAG_INPUT;
+
+		if (mode == OUTPUT)
+			f = GPIO_V2_LINE_FLAG_OUTPUT;
+		else if (mode == INPUT_PULLUP)
+			f |= GPIO_V2_LINE_FLAG_BIAS_PULL_UP;
+		else if (mode == INPUT_PULLDOWN)
+			f |= GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN;
+		else
+			f |= GPIO_V2_LINE_FLAG_BIAS_DISABLED;
+
+		detachInterrupt(gpio);
+		release_line(gpio);
+		line_fd[gpio] = request_line(gpio, f);
+		if (line_fd[gpio] < 0)
+			return -1;
+		warn_flash_pins(gpio, mode == OUTPUT);
+		return 0;
+	}
+
+	if (mode_function(mode, &func, &sig) < 0)
+		return -1;
+	if (!(supported[gpio] & (1U << func)) ||
+	    (func == FUNC_ANALOG && !has_adc(gpio))) {
+		errno = ENOTSUP;
+		return -1;
+	}
+	if (func == FUNC_UART)
+		partner = flash_uart_partner(gpio);
+	if (conflicts(gpio, func, sig, partner)) {
+		errno = EADDRINUSE;
+		return -1;
+	}
+
+	/* Hold the line while writing, so nobody else can take it meanwhile */
+	detachInterrupt(gpio);
+	release_line(gpio);
+	fd = request_line(gpio, GPIO_V2_LINE_FLAG_INPUT);
+	if (fd < 0)
+		return -1;
+
+	if (partner >= 0) {
+		cfg = PIN_CFG(partner);
+		cfg &= ~(CFG_FUNC | CFG_OE);
+		PIN_CFG(partner) = cfg | (FUNC_GPIO << 8);
+		fprintf(stderr,
+			"ox64-pin: note: GPIO%d (header pin %d) was UART0 for the M0 log; "
+			"moved it to GPIO so GPIO%d can use UART slot %d. "
+			"The M0 log on header pins 1/2 stops until reset.\n",
+			partner, partner == 14 ? 1 : 2, gpio, gpio % 12);
+	}
+
+	if (is_i2c(func))
+		flags = CFG_PU | CFG_IE | CFG_SMT;
+	else if (func == FUNC_SPI0 || func == FUNC_SPI1)
+		flags = CFG_IE | CFG_SMT | (gpio % 4 == 2 ? CFG_PU : 0);
+	else if (func == FUNC_UART)
+		flags = CFG_IE | CFG_SMT | ((sig & 1) ? CFG_PU : 0); /* CTS, RX */
+	else if (func == FUNC_I2S || func == FUNC_PDM || is_jtag(func))
+		flags = CFG_IE | CFG_SMT;
+
+	if (sig >= 0) {
+		uint32_t val = glb[uart_reg(gpio)];
+
+		val &= ~(0xfU << uart_shift(gpio));
+		val |= (uint32_t)sig << uart_shift(gpio);
+		glb[uart_reg(gpio)] = val;
+	}
+
+	cfg = PIN_CFG(gpio);
+	cfg &= ~(CFG_FUNC | CFG_IE | CFG_SMT | CFG_PU | CFG_PD | CFG_OE | CFG_MODE);
+	PIN_CFG(gpio) = cfg | flags | (func << 8);
+
+	close(fd);
+	warn_flash_pins(gpio, peripheral_drives(func, gpio, sig));
+	return 0;
+}
+
+int digitalWrite(int gpio, int value)
+{
+	struct gpio_v2_line_values vals;
+
+	if (!glb || gpio < 0 || gpio >= GPIO_COUNT || line_fd[gpio] < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&vals, 0, sizeof(vals));
+	vals.mask = 1;
+	vals.bits = value ? 1 : 0;
+	return ioctl(line_fd[gpio], GPIO_V2_LINE_SET_VALUES_IOCTL, &vals);
+}
+
+int digitalRead(int gpio)
+{
+	struct gpio_v2_line_values vals;
+
+	if (!glb || gpio < 0 || gpio >= GPIO_COUNT || line_fd[gpio] < 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&vals, 0, sizeof(vals));
+	vals.mask = 1;
+	if (ioctl(line_fd[gpio], GPIO_V2_LINE_GET_VALUES_IOCTL, &vals) < 0)
+		return -1;
+	return (vals.bits & 1) ? 1 : 0;
+}
+
+/* ---- Pin interrupts (item I), GPIO character device v2 edge events ---- */
+
+static uint64_t edge_flags(int mode)
+{
+	uint64_t f = GPIO_V2_LINE_FLAG_INPUT;
+
+	if (mode & RISING)
+		f |= GPIO_V2_LINE_FLAG_EDGE_RISING;
+	if (mode & FALLING)
+		f |= GPIO_V2_LINE_FLAG_EDGE_FALLING;
+	return f;
+}
+
+static int edge_of(const struct gpio_v2_line_event *ev)
+{
+	return ev->id == GPIO_V2_LINE_EVENT_RISING_EDGE ? RISING : FALLING;
+}
+
+static void irq_wake_thread(void)
+{
+	if (irq_wake[1] >= 0) {
+		char c = 1;
+
+		ssize_t ignored = write(irq_wake[1], &c, 1);
+
+		(void)ignored;	/* thread also wakes on the next event */
+	}
+}
+
+static void *irq_watcher(void *unused)
+{
+	(void)unused;
+	for (;;) {
+		struct pollfd pfd[GPIO_COUNT + 1];
+		int map[GPIO_COUNT];
+		int n = 0, i, r;
+
+		pthread_mutex_lock(&irq_lock);
+		for (i = 0; i < GPIO_COUNT; i++) {
+			if (irq[i].fd < 0)
+				continue;
+			pfd[n].fd = irq[i].fd;
+			pfd[n].events = POLLIN;
+			map[n++] = i;
+		}
+		pthread_mutex_unlock(&irq_lock);
+
+		pfd[n].fd = irq_wake[0];
+		pfd[n].events = POLLIN;
+
+		r = poll(pfd, n + 1, -1);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (pfd[n].revents & POLLIN) {
+			char buf[16];
+
+			while (read(irq_wake[0], buf, sizeof(buf)) > 0)
+				;
+		}
+		for (i = 0; i < n; i++) {
+			struct gpio_v2_line_event ev;
+			void (*cb)(int, int, void *);
+			void *arg;
+			int edge;
+
+			if (!(pfd[i].revents & POLLIN))
+				continue;
+			if (read(pfd[i].fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev))
+				continue;
+			edge = edge_of(&ev);
+			pthread_mutex_lock(&irq_lock);
+			cb = irq[map[i]].fd == pfd[i].fd ? irq[map[i]].callback : NULL;
+			arg = irq[map[i]].arg;
+			pthread_mutex_unlock(&irq_lock);
+			if (cb)
+				cb(map[i], edge, arg);
+		}
+	}
+	return NULL;
+}
+
+static int check_irq_args(int gpio, int mode)
+{
+	if (gpio < 0 || gpio >= GPIO_COUNT || supported[gpio] == 0 ||
+	    mode < RISING || mode > CHANGE) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (reserved(gpio)) {
+		errno = EPERM;
+		return -1;
+	}
+	return ox64PinBegin();
+}
+
+int attachInterrupt(int gpio, void (*callback)(int gpio, int edge, void *arg),
+		    int mode, void *arg)
+{
+	int fd, ret = 0;
+
+	if (!callback) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (check_irq_args(gpio, mode) < 0)
+		return -1;
+
+	pthread_mutex_lock(&irq_lock);
+	if (irq[gpio].fd >= 0) {
+		close(irq[gpio].fd);
+		irq[gpio].fd = -1;
+	}
+	release_line(gpio);
+	fd = request_line(gpio, edge_flags(mode));
+	if (fd < 0) {
+		ret = -1;
+		goto out;
+	}
+	irq[gpio].fd = fd;
+	irq[gpio].mode = mode;
+	irq[gpio].callback = callback;
+	irq[gpio].arg = arg;
+
+	if (irq_wake[0] < 0 && pipe2(irq_wake, O_NONBLOCK | O_CLOEXEC) < 0) {
+		ret = -1;
+		goto fail;
+	}
+	if (!irq_thread_running) {
+		if (pthread_create(&irq_thread, NULL, irq_watcher, NULL) != 0) {
+			errno = EAGAIN;
+			ret = -1;
+			goto fail;
+		}
+		pthread_detach(irq_thread);
+		irq_thread_running = 1;
+	}
+	irq_wake_thread();
+	goto out;
+
+fail:
+	close(irq[gpio].fd);
+	irq[gpio].fd = -1;
+	irq[gpio].callback = NULL;
+out:
+	pthread_mutex_unlock(&irq_lock);
+	return ret;
+}
+
+int detachInterrupt(int gpio)
+{
+	if (gpio < 0 || gpio >= GPIO_COUNT) {
+		errno = EINVAL;
+		return -1;
+	}
+	pthread_mutex_lock(&irq_lock);
+	if (irq[gpio].fd >= 0) {
+		close(irq[gpio].fd);
+		irq[gpio].fd = -1;
+		irq[gpio].callback = NULL;
+		irq_wake_thread();
+	}
+	pthread_mutex_unlock(&irq_lock);
+	return 0;
+}
+
+int ox64WaitForEdge(int gpio, int mode, int timeout_ms)
+{
+	struct pollfd pfd;
+	struct gpio_v2_line_event ev;
+	int fd, r, ret;
+
+	if (check_irq_args(gpio, mode) < 0)
+		return -1;
+
+	pthread_mutex_lock(&irq_lock);
+	if (irq[gpio].fd >= 0) {
+		pthread_mutex_unlock(&irq_lock);
+		errno = EBUSY;	/* pin has an attached interrupt */
+		return -1;
+	}
+	release_line(gpio);
+	fd = request_line(gpio, edge_flags(mode));
+	pthread_mutex_unlock(&irq_lock);
+	if (fd < 0)
+		return -1;
+
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	do {
+		r = poll(&pfd, 1, timeout_ms);
+	} while (r < 0 && errno == EINTR);
+
+	if (r == 0)
+		ret = 0;
+	else if (r < 0)
+		ret = -1;
+	else if (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
+		ret = edge_of(&ev);
+	else {
+		errno = EIO;
+		ret = -1;
+	}
+	close(fd);
+	return ret;
+}
