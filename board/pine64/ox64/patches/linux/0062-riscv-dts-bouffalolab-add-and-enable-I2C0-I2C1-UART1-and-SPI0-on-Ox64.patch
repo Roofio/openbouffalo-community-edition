@@ -1,0 +1,150 @@
+From 1e9cbba29c433c0afa1a9b621d79d380dad8261c Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 11:25:18 -0500
+Subject: [PATCH] riscv: dts: bouffalolab: add and enable I2C0, I2C1, UART1 and
+ SPI0 on Ox64
+
+---
+ .../dts/bouffalolab/bl808-pine64-ox64.dts     | 35 +++++++++++++
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi    | 49 +++++++++++++++++++
+ 2 files changed, 84 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+index 5b77852..3c130b2 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -15,8 +15,12 @@
+ 	aliases {
+ 		serial0 = &uart0;
+ 		serial1 = &uart1;
++		serial2 = &mcu_uart1;
++		i2c0 = &i2c0;
++		i2c1 = &i2c1;
+ 		i2c2 = &i2c2;
+ 		i2c3 = &i2c3;
++		spi0 = &spi0;
+ 		spi1 = &spi1;
+ 	};
+ 
+@@ -76,6 +80,33 @@
+ 
+ };
+ 
++&mcu_clk {
++	status = "okay";
++};
++
++&i2c0 {
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++&i2c1 {
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++&spi0 {
++	/*
++	 * No fixed pinctrl or cs-gpios: ox64-pin routes SPI0 pins at runtime.
++	 */
++	status = "okay";
++
++	spidev@0 {
++		compatible = "rohm,dh2228fv";
++		reg = <0>;
++		spi-max-frequency = <20000000>;
++	};
++};
++
+ &i2c_clk {
+ 	status = "okay";
+ };
+@@ -135,6 +166,10 @@
+ 	status = "okay";
+ };
+ 
++&mcu_uart1 {
++	status = "okay";
++};
++
+ &sdhci0 {
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&sdh_pins>;
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index f3b183a..a39918b 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -104,6 +104,35 @@
+ 			status = "disabled";
+ 		};
+ 
++		mcu_clk: clock-controller@20000180 {
++			compatible = "bflb,bl808-mcu-i2c-clk";
++			reg = <0x20000180 0x4>, <0x200001b0 0x4>,
++			      <0x20000584 0x4>;
++			clocks = <&xtal>;
++			#clock-cells = <1>;
++			status = "disabled";
++		};
++
++		i2c0: i2c@2000a300 {
++			compatible = "bflb,bl808-i2c";
++			reg = <0x2000a300 0x100>;
++			interrupts-extended = <&m0ic 32>;
++			clocks = <&mcu_clk 0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c1: i2c@2000a900 {
++			compatible = "bflb,bl808-i2c";
++			reg = <0x2000a900 0x100>;
++			interrupts-extended = <&m0ic 39>;
++			clocks = <&mcu_clk 1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		i2c_clk: clock-controller@30007000 {
+ 			compatible = "bflb,bl808-mm-i2c-clk";
+ 			reg = <0x30007000 0x4>, <0x30007010 0x4>,
+@@ -139,6 +168,17 @@
+ 			reg = <0x20000510 0x4>;
+ 		};
+ 
++		spi0: spi@2000a200 {
++			compatible = "bflb,bl808-spi";
++			reg = <0x2000a200 0x100>;
++			interrupts-extended = <&m0ic 27>;
++			clocks = <&mcu_clk 2>;
++			bflb,host-mode = <&glb_parm 12>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		spi1: spi@30008000 {
+ 			compatible = "bflb,bl808-spi";
+ 			reg = <0x30008000 0x1000>;
+@@ -166,6 +206,15 @@
+ 			status = "disabled";
+ 		};
+ 
++		/* MCU UART1; uart0 is MM UART (ttyS0) and uart1 above is MCU UART2 (ttyS1) */
++		mcu_uart1: serial@2000a100 {
++			compatible = "bflb,bl808-uart";
++			reg = <0x2000a100 0x100>;
++			interrupts-extended = <&m0ic 29>;
++			clocks = <&mcu_clk 3>;
++			status = "disabled";
++		};
++
+ 		pwm: pwm@2000a400 {
+ 			compatible = "bflb,bl808-pwm";
+ 			reg = <0x2000a400 0x100>;
+-- 
+2.43.0
+

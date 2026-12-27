@@ -1,0 +1,66 @@
+From 23de40e00b79f2d37a8921350869c9692a7f8677 Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 11:25:18 -0500
+Subject: [PATCH] serial: bflb: add RTS flow control support
+
+---
+ drivers/tty/serial/bflb_uart.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/drivers/tty/serial/bflb_uart.c b/drivers/tty/serial/bflb_uart.c
+index 06ad391..961011e 100644
+--- a/drivers/tty/serial/bflb_uart.c
++++ b/drivers/tty/serial/bflb_uart.c
+@@ -43,6 +43,8 @@
+ #define UART_URX_RTO_TIMER		0x18
+ #define  UART_CR_URX_RTO_VALUE_MSK	GENMASK(7, 0)
+ #define UART_SW_MODE			0x1c
++#define  UART_CR_URX_RTS_SW_MODE	BIT(2)
++#define  UART_CR_URX_RTS_SW_VAL		BIT(3)
+ #define UART_INT_STS			(0x20)
+ #define  UART_UTX_END_INT		BIT(0)
+ #define  UART_URX_END_INT		BIT(1)
+@@ -87,6 +89,7 @@
+ struct bflb_uart_port {
+ 	struct uart_port port;
+ 	struct clk *clk;
++	bool crtscts;
+ };
+ 
+ #define to_bflb_uart_port(p) (container_of((p), \
+@@ -122,6 +125,16 @@ static unsigned int bflb_uart_get_mctrl(struct uart_port *port)
+ 
+ static void bflb_uart_set_mctrl(struct uart_port *port, unsigned int sigs)
+ {
++	struct bflb_uart_port *bp = to_bflb_uart_port(port);
++	u32 val;
++
++	val = rdl(port, UART_SW_MODE);
++	val &= ~(UART_CR_URX_RTS_SW_MODE | UART_CR_URX_RTS_SW_VAL);
++	if (!(sigs & TIOCM_RTS))
++		val |= UART_CR_URX_RTS_SW_MODE | UART_CR_URX_RTS_SW_VAL;
++	else if (!bp->crtscts)
++		val |= UART_CR_URX_RTS_SW_MODE;
++	wrl(port, UART_SW_MODE, val);
+ }
+ 
+ static void bflb_uart_start_tx(struct uart_port *port)
+@@ -207,6 +220,7 @@ static void bflb_uart_set_termios(struct uart_port *port,
+ 	valt |= (val << UART_CR_UTX_BIT_CNT_P_SFT);
+ 
+ 	/* flow control */
++	to_bflb_uart_port(port)->crtscts = !!(termios->c_cflag & CRTSCTS);
+ 	if (termios->c_cflag & CRTSCTS)
+ 		valt |= UART_CR_UTX_CTS_EN;
+ 
+@@ -218,6 +232,7 @@ static void bflb_uart_set_termios(struct uart_port *port,
+ 
+ 	wrl(port, UART_UTX_CONFIG, valt);
+ 	wrl(port, UART_URX_CONFIG, valr);
++	bflb_uart_set_mctrl(port, port->mctrl);
+ 
+ 	min = port->uartclk / (UART_CR_UTX_BIT_PRD + 1);
+ 	baud = uart_get_baud_rate(port, termios, old, min, 4000000);
+-- 
+2.43.0
+
