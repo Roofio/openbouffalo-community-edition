@@ -339,10 +339,12 @@ To keep the M0 debug log running after boot, enable
 `BR2_OX64_KEEP_M0_UART0_LOG` in Buildroot and reflash
 `m0_lowload_bl808_m0.bin`. Do not use `/dev/ttyS3` with that option enabled.
 
-The closed-source Wi-Fi firmware replaces the M0 bootloader when Wi-Fi starts and
-initializes UART0 on header pins 1 and 2. It may interfere with `/dev/ttyS3`.
-Use UART1 (`/dev/ttyS2`) or UART2 (`/dev/ttyS1`) if you need a serial port while
-Wi-Fi is running.
+The `blwnet` Wi-Fi driver auto-loads at boot and replaces the M0 bootloader with
+the closed-source Wi-Fi firmware (`bl808-m0-fh.bin`), which reclaims UART0
+(`0x2000a000`, IRQ 28) and header pins 1 and 2 (GPIO14/15). Run `rmmod blwnet`
+to halt the M0 Wi-Fi firmware before using `/dev/ttyS3` (and `modprobe blwnet`
+to restore Wi-Fi). If you need a serial port while Wi-Fi is loaded, use UART1
+(`/dev/ttyS2`) or UART2 (`/dev/ttyS1`).
 
 ## Moving the Linux console
 

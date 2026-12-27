@@ -1,0 +1,20 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] bl_xram_eth: halt M0 firmware on module unload
+
+When blwnet.ko is unloaded (rmmod blwnet), halt the M0 core so the
+closed-source Wi-Fi firmware (bl808-m0-fh.bin) stops using MCU UART0
+(0x2000a000, IRQ 28) and Linux can use /dev/ttyS3 cleanly.
+
+---
+diff --git a/bl_xram_eth.c b/bl_xram_eth.c
+--- a/bl_xram_eth.c
++++ b/bl_xram_eth.c
+@@ -709,6 +709,8 @@ static void bl_xram_eth_deinit(struct platform_device *pdev)
+ 
+     bl_ipc_deinit(dev);
+ 
++    bflb_halt_m0();
++
+     skb_queue_purge(&dev->tx_sk_list);
+     skb_queue_purge(&dev->rx_sk_list);
+ 

@@ -18,6 +18,8 @@
 #define GLB_BASE 0x20000000UL
 #define GLB_MAP_SIZE 0x1000UL
 #define GPIO_CFG0 0x8C4
+#define PARM_CFG0 0x510
+#define UART_SWAP_SHIFT 2
 #define UART_CFG1 0x154
 #define UART_CFG2 0x158
 
@@ -222,19 +224,35 @@ static unsigned pin_func(int gpio)
 	return (PIN_CFG(gpio) & CFG_FUNC) >> 8;
 }
 
-static unsigned uart_reg(int gpio)
+/*
+ * Each GPIO maps to UART signal slot gpio % 12, unless its 12-pin group bit in
+ * GLB_PARM_CFG0[5:2] (uart_swap_set) is set, which rotates that group by 6.
+ */
+static unsigned uart_slot(int gpio)
 {
-	return ((gpio % 12) < 8 ? UART_CFG1 : UART_CFG2) / 4;
+	unsigned slot = (unsigned)(gpio % 12);
+	unsigned swap = (glb[PARM_CFG0 / 4] >> UART_SWAP_SHIFT) & 0xfU;
+
+	if (swap & (1U << (gpio / 12)))
+		slot = (slot + 6) % 12;
+	return slot;
 }
 
-static unsigned uart_shift(int gpio)
+static unsigned uart_reg_for_slot(unsigned slot)
 {
-	return ((gpio % 12) % 8) * 4;
+	return (slot < 8 ? UART_CFG1 : UART_CFG2) / 4;
+}
+
+static unsigned uart_shift_for_slot(unsigned slot)
+{
+	return (slot % 8) * 4;
 }
 
 static int uart_sig_of(int gpio)
 {
-	return (int)((glb[uart_reg(gpio)] >> uart_shift(gpio)) & 0xf);
+	unsigned slot = uart_slot(gpio);
+
+	return (int)((glb[uart_reg_for_slot(slot)] >> uart_shift_for_slot(slot)) & 0xf);
 }
 
 int ox64PinFunction(int gpio, int *uart_sig)
@@ -331,13 +349,13 @@ static int is_jtag(unsigned func)
  */
 static int flash_uart_partner(int gpio)
 {
-	int slot = gpio % 12;
+	unsigned slot = uart_slot(gpio);
 
 	if (gpio == 14 || gpio == 15)
 		return -1;
-	if (slot == 2 && pin_func(14) == FUNC_UART)
+	if (pin_func(14) == FUNC_UART && uart_slot(14) == slot)
 		return 14;
-	if (slot == 3 && pin_func(15) == FUNC_UART)
+	if (pin_func(15) == FUNC_UART && uart_slot(15) == slot)
 		return 15;
 	return -1;
 }
@@ -367,7 +385,7 @@ static int conflicts(int gpio, unsigned func, int sig, int ignore)
 		/* Shared uart_sig slot, or the same signal on two pins */
 		if (func == FUNC_UART && other_func == FUNC_UART) {
 			other_sig = uart_sig_of(other);
-			if (other % 12 == gpio % 12 || other_sig == sig)
+			if (uart_slot(other) == uart_slot(gpio) || other_sig == sig)
 				return 1;
 		}
 	}
@@ -538,7 +556,7 @@ int pinMode(int gpio, int mode)
 			"ox64-pin: note: GPIO%d (header pin %d) was using a shared UART slot; "
 			"moved it to GPIO so GPIO%d can use UART slot %d. "
 			"Any UART use of header pin %d stops until it is routed again.\n",
-			partner, partner == 14 ? 1 : 2, gpio, gpio % 12,
+			partner, partner == 14 ? 1 : 2, gpio, uart_slot(gpio),
 			partner == 14 ? 1 : 2);
 	}
 
@@ -553,11 +571,28 @@ int pinMode(int gpio, int mode)
 		flags = CFG_IE;	/* as the emac-pins group in bl808.dtsi */
 
 	if (sig >= 0) {
-		uint32_t val = glb[uart_reg(gpio)];
+		unsigned slot = uart_slot(gpio);
+		unsigned i;
 
-		val &= ~(0xfU << uart_shift(gpio));
-		val |= (uint32_t)sig << uart_shift(gpio);
-		glb[uart_reg(gpio)] = val;
+		/*
+		 * Clear any other slot still holding the same signal to 0xf,
+		 * matching Bouffalo bflb_gpio_uart_init(): BL808 checks all 12
+		 * UART_CFG1/CFG2 slots for RX signal matches.
+		 */
+		for (i = 0; i < 12; i++) {
+			unsigned reg = uart_reg_for_slot(i);
+			unsigned shift = uart_shift_for_slot(i);
+			uint32_t val = glb[reg];
+
+			if (i == slot) {
+				val &= ~(0xfU << shift);
+				val |= (uint32_t)sig << shift;
+				glb[reg] = val;
+			} else if (((val >> shift) & 0xfU) == (uint32_t)sig) {
+				val |= 0xfU << shift;
+				glb[reg] = val;
+			}
+		}
 	}
 
 	cfg = PIN_CFG(gpio);
