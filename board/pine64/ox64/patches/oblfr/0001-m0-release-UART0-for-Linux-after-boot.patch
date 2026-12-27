@@ -1,0 +1,57 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] m0: release UART0 for Linux after boot
+
+M0 still prints its boot log on GPIO14/15. Before releasing D0, stop M0 logging and release UART0 and those pins for Linux.
+
+---
+diff --git a/bsp/common/bl808/src/bl808_bsp_m0.c b/bsp/common/bl808/src/bl808_bsp_m0.c
+--- a/bsp/common/bl808/src/bl808_bsp_m0.c
++++ b/bsp/common/bl808/src/bl808_bsp_m0.c
+@@ -5,6 +5,8 @@
+ #include <bl808_tzc_sec.h>
+ #include <bflb_clock.h>
+ #include <bflb_uart.h>
++#include <bflb_gpio.h>
++#include <bflb_mtimer.h>
+ #include <bflb_flash.h>
+ #include <bl808_bsp_common.h>
+ #include "log.h"
+@@ -148,6 +150,27 @@
+ }
+ 
+ 
++#ifndef OX64_KEEP_M0_UART0_LOG
++/*
++ * Keep the M0 boot log, then hand UART0 to Linux before starting D0.
++ * Only runtime registers are changed; the boot ROM still uses GPIO14/15
++ * (header pins 1/2) for serial flashing.
++ */
++static void console_release(void)
++{
++    struct bflb_device_s *gpio = bflb_device_get_by_name("gpio");
++
++    while (!bflb_uart_txempty(console))
++        ;
++    bflb_mtimer_delay_ms(1);    /* let the last byte leave the shift register */
++    bflb_uart_set_console(NULL);
++    bflb_uart_deinit(console);
++
++    bflb_gpio_init(gpio, GPIO_PIN_14, GPIO_INPUT | GPIO_PULLUP | GPIO_SMT_EN);
++    bflb_gpio_init(gpio, GPIO_PIN_15, GPIO_INPUT | GPIO_PULLUP | GPIO_SMT_EN);
++}
++#endif
++
+ #if defined(CONFIG_PINMUX_ENABLE_SDH)
+ void enable_sdh_periheral() {    
+     LOG_D("Enabling SD Card\r\n");
+@@ -217,6 +240,10 @@
+     bflb_sf_ctrl_set_flash_image_offset(CONFIG_LP_FLASH_ADDR + 0x1000, 2, SF_CTRL_FLASH_BANK1);
+ 
+ 
++#ifndef OX64_KEEP_M0_UART0_LOG
++    console_release();
++#endif
++
+     bflb_irq_restore(flag);
+ 
+     /* we do not check header at 0x100000, just boot */

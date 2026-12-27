@@ -1,0 +1,35 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] bl808: allow moving the debug UART console pins
+
+---
+diff --git a/board/bflb/bl808/board.c b/board/bflb/bl808/board.c
+--- a/board/bflb/bl808/board.c
++++ b/board/bflb/bl808/board.c
+@@ -7,6 +7,14 @@
+ #include <asm/io.h>
+ #include <bl808/glb_reg.h>
+ #include <bl808/mm_misc_reg.h>
++
++/* UART3 console pins, selected by the Buildroot configuration. */
++#ifndef OX64_CONSOLE_TX
++#define OX64_CONSOLE_TX			16
++#endif
++#ifndef OX64_CONSOLE_RX
++#define OX64_CONSOLE_RX			17
++#endif
+ 
+ #define GLB_BASE			(void *)0x20000000
+ #define MM_MISC_BASE			(void *)0x30000000
+@@ -39,9 +47,9 @@
+ 		u32 val = (21 << GLB_REG_GPIO_0_FUNC_SEL_POS) |
+ 			  GLB_REG_GPIO_0_IE_MSK;
+ 
+-		/* Enable GPIO16-17 and set their function to MM_UART. */
+-		writel(val, GLB_BASE + GLB_GPIO_CFG16_OFFSET);
+-		writel(val, GLB_BASE + GLB_GPIO_CFG17_OFFSET);
++		/* Set the console pins to MM_UART. */
++		writel(val, GLB_BASE + GLB_GPIO_CFG0_OFFSET + 4 * OX64_CONSOLE_TX);
++		writel(val, GLB_BASE + GLB_GPIO_CFG0_OFFSET + 4 * OX64_CONSOLE_RX);
+ 	}
+ }
+ 

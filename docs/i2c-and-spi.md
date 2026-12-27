@@ -1,6 +1,41 @@
-# I2C2 and SPI1 on the Ox64 (v1.1.0)
+# I2C and SPI on the Ox64
 
-v1.1.0 enables two peripheral buses on the 40-pin header, and both were tested on real hardware:
+All four I2C controllers and both SPI controllers are enabled on the 40-pin
+header. Pins are selected at runtime with `ox64-pin` or at boot in
+`/etc/ox64-pins.conf`.
+
+| Controller | Device | Default pins |
+|---|---|---|
+| I2C0 | `/dev/i2c-0` | None; select at runtime |
+| I2C1 | `/dev/i2c-1` | None; select at runtime |
+| I2C2 | `/dev/i2c-2` | Header pin 27 (GPIO6, SCL), header pin 26 (GPIO7, SDA) |
+| I2C3 | `/dev/i2c-3` | None; select at runtime |
+| SPI0 | `/dev/spidev0.0` | None; select at runtime |
+| SPI1 | `/dev/spidev1.0` | Header pins 22 (GPIO28, CS), 21 (GPIO29, MOSI), 25 (GPIO30, MISO), 24 (GPIO31, SCLK) |
+
+All I2C buses run at 100 kHz. Even GPIO numbers are SCL and odd GPIO numbers are
+SDA. For SPI, GPIO % 4 determines the signal: 0 = CS, 1 = MOSI, 2 = MISO,
+3 = SCLK.
+
+```sh
+# I2C0: header pin 4 (GPIO12, SCL), header pin 5 (GPIO13, SDA)
+ox64-pin set pin4 i2c0
+ox64-pin set pin5 i2c0
+i2cdetect -y -r 0
+
+# I2C1: header pin 17 (GPIO24, SCL), header pin 16 (GPIO25, SDA)
+ox64-pin set pin17 i2c1
+ox64-pin set pin16 i2c1
+i2cdetect -y -r 1
+```
+
+To use I2C3, release the pins first and use `i2c3` instead. For SPI0, release
+header pins 17, 16, 20 and 19 if they are in use, then set them to `spi0`:
+header pin 17 (GPIO24, CS), 16 (GPIO25, MOSI), 20 (GPIO26, MISO) and
+19 (GPIO27, SCLK). See [Pins and peripherals](pins-and-peripherals.md) for the
+full pin table.
+
+The default I2C2 and SPI1 buses were tested on real hardware:
 
 - **I2C2** as `/dev/i2c-2`, tested with an SSD1306 OLED display at address `0x3c`.
 - **SPI1** as `/dev/spidev1.0`, tested with a loopback wire between Pin 21 and Pin 25.
@@ -95,3 +130,5 @@ EOF
 4. Remove the wire and run it again. `RX` becomes all `\xff` bytes, which proves the data really traveled over the wire.
 
 The OLED on I2C2 can stay connected during this test, because the I2C2 and SPI1 pins do not overlap.
+
+To test SPI0, use the SPI0 pins listed above, connect header pin 16 (GPIO25, MOSI) to header pin 20 (GPIO26, MISO), and change `/dev/spidev1.0` to `/dev/spidev0.0` in the script.

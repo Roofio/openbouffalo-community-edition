@@ -67,15 +67,62 @@ static pthread_t irq_thread;
 static int irq_thread_running;
 static int irq_wake[2] = { -1, -1 };
 
+#ifndef CONSOLE_PINS_DT
+#define CONSOLE_PINS_DT "/proc/device-tree/soc/pinctrl@0x200008C4/console-pins/pins"
+#endif
+
 /*
- * Never touched: SD card (0-5), unbonded (9-10), console (16-17),
- * card detect (19), SPI NOR (34-39). GPIO14/15 (header pins 1/2) are only
- * used for flashing at boot and can be selected afterwards.
+ * The device tree lists the console pins as NUL-terminated strings, e.g.
+ * "GPIO16\0GPIO17\0". Fall back to the default console if it is unavailable.
+ */
+static uint64_t console_pins(void)
+{
+	const uint64_t defaults = (1ULL << 16) | (1ULL << 17);
+	char buf[256];
+	uint64_t mask = 0;
+	ssize_t n;
+	int fd, i = 0;
+
+	fd = open(CONSOLE_PINS_DT, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return defaults;
+	do {
+		n = read(fd, buf, sizeof(buf));
+	} while (n < 0 && errno == EINTR);
+	close(fd);
+	if (n <= 0 || n == sizeof(buf))
+		return defaults;
+
+	while (i < n) {
+		int gpio = 0, digits = 0;
+
+		if (n - i < 5 || memcmp(buf + i, "GPIO", 4))
+			return defaults;
+		i += 4;
+		while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+			gpio = gpio * 10 + (buf[i++] - '0');
+			if (++digits > 2 || gpio >= GPIO_COUNT)
+				return defaults;
+		}
+		if (!digits || i >= n || buf[i] != '\0')
+			return defaults;
+		mask |= 1ULL << gpio;
+		i++;
+	}
+	return mask ? mask : defaults;
+}
+
+/*
+ * Never touched: SD card (0-5), unbonded (9-10), the console pins from the
+ * device tree, card detect (19), SPI NOR (34-39). GPIO14/15 (header pins 1/2)
+ * are only used for flashing at boot and can be selected afterwards.
  */
 static int reserved(int gpio)
 {
-	return gpio <= 5 || gpio == 9 || gpio == 10 || gpio == 16 ||
-	       gpio == 17 || gpio == 19 || (gpio >= 34 && gpio <= 39);
+	if (gpio <= 5 || gpio == 9 || gpio == 10 || gpio == 19 ||
+	    (gpio >= 34 && gpio <= 39))
+		return 1;
+	return (console_pins() >> gpio) & 1;
 }
 
 static int has_adc(int gpio)
@@ -278,9 +325,9 @@ static int is_jtag(unsigned func)
 
 /*
  * UART slots 2 and 3: GPIO14/15 (header pins 1/2) share uart_sig slots with
- * GPIO26/27. After boot M0 still routes GPIO14/15 to UART0 for its log, so
- * the reference library refused 26/27 for UART. Instead, take GPIO14 or
- * GPIO15 off function 7 when it is the only thing in the way.
+ * GPIO26/27. Older M0 firmware, or a build that keeps the M0 log, leaves
+ * GPIO14/15 routed to UART0. Take GPIO14 or GPIO15 off function 7 when it
+ * is the only thing in the way.
  */
 static int flash_uart_partner(int gpio)
 {
@@ -488,10 +535,11 @@ int pinMode(int gpio, int mode)
 		cfg &= ~(CFG_FUNC | CFG_OE);
 		PIN_CFG(partner) = cfg | (FUNC_GPIO << 8);
 		fprintf(stderr,
-			"ox64-pin: note: GPIO%d (header pin %d) was UART0 for the M0 log; "
+			"ox64-pin: note: GPIO%d (header pin %d) was using a shared UART slot; "
 			"moved it to GPIO so GPIO%d can use UART slot %d. "
-			"The M0 log on header pins 1/2 stops until reset.\n",
-			partner, partner == 14 ? 1 : 2, gpio, gpio % 12);
+			"Any UART use of header pin %d stops until it is routed again.\n",
+			partner, partner == 14 ? 1 : 2, gpio, gpio % 12,
+			partner == 14 ? 1 : 2);
 	}
 
 	if (is_i2c(func))

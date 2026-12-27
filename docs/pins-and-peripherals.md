@@ -57,8 +57,9 @@ The PWM column shows the channel number when the pin is set to `pwm0` / `pwm1`.
 | 39 | VSYS | — | — | — | — | — | — | — |
 | 40 | VBUS | — | — | — | — | — | — | — |
 
-Header pins 31 and 32 show the functions supported by the BL808, but they are
-protected as the Linux console and cannot be changed.
+Header pins 31 and 32 show the functions supported by the BL808, but by default
+they are protected as the Linux console and cannot be changed. See
+[Moving the Linux console](#moving-the-linux-console).
 
 GPIO40 and GPIO41 (header pins 7 and 6) are also the 32 kHz crystal pins.
 
@@ -66,8 +67,9 @@ GPIO40 and GPIO41 (header pins 7 and 6) are also the 32 kHz crystal pins.
 
 `ox64-pin` refuses to change these pins:
 
-- **Console:** UART3, header pin 32 (GPIO16, TX) and header pin 31 (GPIO17, RX),
-  `/dev/ttyS0` at 2,000,000 baud.
+- **Console:** UART3, by default header pin 32 (GPIO16, TX) and header pin 31
+  (GPIO17, RX), `/dev/ttyS0` at 2,000,000 baud. `ox64-pin` reads the active
+  console pins from `/proc/device-tree`.
 - **microSD:** GPIO0–GPIO5 and GPIO19 (card detect), on the board.
 - **SPI NOR flash:** GPIO34–GPIO39, on the board.
 - **Unbonded:** GPIO9 and GPIO10.
@@ -272,17 +274,17 @@ several transfers needs chip select held throughout, drive a separate GPIO as
 chip select. A loopback test is in [I2C and SPI](i2c-and-spi.md); change
 `/dev/spidev1.0` to `/dev/spidev0.0` to test SPI0.
 
-## UART1 and UART2
+## UART0, UART1 and UART2
 
 UART signals can be routed to any available GPIO pin. Note that the Linux device
 numbers differ from the BL808 UART numbers.
 
 | BL808 UART | Linux device | Use |
 |---|---|---|
-| UART3 | `/dev/ttyS0` | Linux console, 2,000,000 baud, header pins 32 and 31 |
+| UART3 | `/dev/ttyS0` | Linux console, 2,000,000 baud, header pins 32 and 31 by default |
 | UART2 | `/dev/ttyS1` | General purpose |
 | UART1 | `/dev/ttyS2` | General purpose |
-| UART0 | — | Boot ROM flashing and M0 log on header pins 1 and 2 |
+| UART0 | `/dev/ttyS3` | General purpose after boot; also boot ROM flashing and early M0 log on header pins 1 and 2 |
 
 ```sh
 ox64-pin set pin17 uart1-tx    # header pin 17 (GPIO24)
@@ -301,8 +303,97 @@ other device's RX, and the Ox64 RX to the other device's TX.
 Two pins whose GPIO numbers differ by a multiple of 12 share one UART routing
 slot and cannot both be UARTs at the same time. Header pin 20 (GPIO26) and
 header pin 19 (GPIO27) share slots with the flashing pins, header pins 1 and 2.
-Using either as a UART moves the corresponding flashing pin off UART0, and the
-M0 log on that pin stops until reset.
+Using either as a UART moves the corresponding flashing pin off UART0 until it is
+routed again.
+
+### UART0 (`/dev/ttyS3`)
+
+UART0 has no pins assigned in the Linux device tree. The M0 bootloader prints its
+boot log on header pin 1 (GPIO14, TX) and header pin 2 (GPIO15, RX), then releases
+UART0 and leaves those two pins as inputs with pull-ups before starting D0.
+Linux can then use UART0 on any free pins:
+
+```sh
+ox64-pin set pin4 in
+ox64-pin set pin5 in
+ox64-pin set pin4 uart0-tx     # header pin 4 (GPIO12)
+ox64-pin set pin5 uart0-rx     # header pin 5 (GPIO13)
+stty -F /dev/ttyS3 115200 cs8 -cstopb -parenb -crtscts
+```
+
+For hardware flow control, route `uart0-rts` and `uart0-cts` and run
+`stty -F /dev/ttyS3 crtscts`. UART0 can also be routed back to header pins 1 and 2
+after Linux has booted:
+
+```sh
+ox64-pin set pin1 uart0-tx     # header pin 1 (GPIO14)
+ox64-pin set pin2 uart0-rx     # header pin 2 (GPIO15)
+```
+
+These changes only affect runtime registers. Holding **BOOT** while powering on
+still starts the boot ROM, which always uses header pins 1 and 2 for
+[serial flashing](flashing.md). Remove any loopback wire or other device from
+those pins before connecting a flashing adapter.
+
+To keep the M0 debug log running after boot, enable
+`BR2_OX64_KEEP_M0_UART0_LOG` in Buildroot and reflash
+`m0_lowload_bl808_m0.bin`. Do not use `/dev/ttyS3` with that option enabled.
+
+The closed-source Wi-Fi firmware replaces the M0 bootloader when Wi-Fi starts and
+initializes UART0 on header pins 1 and 2. It may interfere with `/dev/ttyS3`.
+Use UART1 (`/dev/ttyS2`) or UART2 (`/dev/ttyS1`) if you need a serial port while
+Wi-Fi is running.
+
+## Moving the Linux console
+
+The Linux console is always `/dev/ttyS0` (BL808 UART3) at 2,000,000 baud, 8N1.
+By default it uses header pin 32 (GPIO16, TX) and header pin 31 (GPIO17, RX).
+UART3 uses function 21: TX pins have GPIO % 4 == 0 and RX pins have
+GPIO % 4 == 1. Any TX pin below can be combined with any RX pin.
+
+| TX header pin | TX GPIO | RX header pin | RX GPIO |
+|---|---|---|---|
+| 4 | 12 | 5 | 13 |
+| 32 (default) | 16 | 31 (default) | 17 |
+| 12 | 20 | 11 | 21 |
+| 17 | 24 | 16 | 25 |
+| 22 | 28 | 21 | 29 |
+| 10 | 32 | 9 | 33 |
+| 7 | 40 | 6 | 41 |
+
+Header pins 1 and 2 (GPIO14/15) cannot be UART3 TX/RX. Header pins 7 and 6 are
+also the 32 kHz crystal pins.
+
+Set the GPIO numbers in the Buildroot `.config`, for example to use header pins
+4 and 5:
+
+```
+BR2_OX64_CONSOLE_TX=12
+BR2_OX64_CONSOLE_RX=13
+```
+
+The same options are in `make menuconfig`. Then rebuild the affected stages:
+
+```sh
+make linux-rebuild uboot-rebuild oblfr-rebuild
+make
+```
+
+The build updates the D0 bootloader, the U-Boot device tree, the Linux device
+tree, and the optional U-Boot debug UART. OpenSBI uses the device tree supplied
+with U-Boot and does not change pins. M0 uses UART0 and is not affected.
+
+Flash both `d0_lowload_bl808_d0.bin` (MCU tab, `0x58100000`) and
+`bl808-firmware.bin` (IOT tab, `0x800000`), and write the new SD card image.
+See [Flashing](flashing.md). Power off the board before moving the console
+adapter to the new pins.
+
+The new console pins are reserved in the Linux device tree and protected by
+`ox64-pin`. The build comments out any lines for those pins in the installed
+`/etc/ox64-pins.conf`, marking them `# Console:`. If the console is no longer on
+header pins 32 and 31, those pins become ordinary pins that `ox64-pin` can use.
+To return to the default, set the options back to 16 and 17 and repeat the build
+and flashing steps.
 
 ## GPADC analog input
 
