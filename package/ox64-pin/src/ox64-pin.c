@@ -64,6 +64,7 @@ static void describe(int gpio, char *out, size_t len)
 	static const char *const i2s[] = { "BCLK", "FS", "DI", "DO" };
 	static const char *const uart[] = { "RTS", "CTS", "TX", "RX" };
 	static const char *const jtag[] = { "TCK", "TDI", "TMS", "TDO" };
+	static const char *const pdm[] = { "PDM_0 data", "PDM_1 data", "clock" };
 	int sig, func = ox64PinFunction(gpio, &sig);
 
 	switch (func) {
@@ -71,7 +72,7 @@ static void describe(int gpio, char *out, size_t len)
 	case 1: snprintf(out, len, "SPI0 %s", spi[gpio % 4]); break;
 	case 2: snprintf(out, len, "flash"); break;
 	case 3: snprintf(out, len, "I2S %s", i2s[gpio % 4]); break;
-	case 4: snprintf(out, len, "PDM"); break;
+	case 4: snprintf(out, len, "PDM %s", pdm[gpio % 3]); break;
 	case 5:
 	case 6: snprintf(out, len, "I2C%d %s", func - 5, gpio % 2 ? "SDA" : "SCL"); break;
 	case 7: snprintf(out, len, "UART%d %s", sig / 4, uart[sig % 4]); break;
