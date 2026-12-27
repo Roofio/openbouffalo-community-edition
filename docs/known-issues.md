@@ -12,7 +12,7 @@ An honest list of what does not work yet in v1.1.0, and where it is tracked.
 | Flashing tool | SPI NOR flashing needs Bouffalo Lab DevCube **1.8.3**; 1.8.4 and newer fail. | Use 1.8.3. Open-source flashing tools are tracked in [#23](https://github.com/Roofio/openbouffalo-community-edition/issues/23). |
 | Old base versions | Linux was upgraded to 6.18.71 LTS in v1.2.0 ([#16](https://github.com/Roofio/openbouffalo-community-edition/issues/16)). Buildroot was upgraded from 2022.11.1 to the 2025.02.21 LTS release ([#17](https://github.com/Roofio/openbouffalo-community-edition/issues/17)). | No workaround needed. |
 | Other peripherals | Camera is not enabled. I2C0–I2C3, SPI0–SPI1, UART0–UART3, PWM, GPADC, GPDAC, I2S and PDM are enabled. See [Pins and peripherals](pins-and-peripherals.md). | Tracked in [#24](https://github.com/Roofio/openbouffalo-community-edition/issues/24). |
-| UART0 and Wi-Fi | The `blwnet` Wi-Fi driver auto-loads at boot and runs closed-source M0 firmware (`bl808-m0-fh.bin`) that claims UART0 and header pins 1 and 2 (GPIO14/15). | Run `rmmod blwnet` to halt M0 before using `/dev/ttyS3`, or use UART1 (`/dev/ttyS2`) / UART2 (`/dev/ttyS1`) while Wi-Fi is loaded. |
+| UART0 and Wi-Fi | The `blwnet` Wi-Fi driver auto-loads at boot and runs closed-source M0 firmware (`bl808-m0-fh.bin`) that claims UART0 and header pins 1 and 2 (GPIO14/15). | Run `rmmod blwnet` to halt M0 before using `/dev/ttyS3`, then release header pins 1 and 2 with `ox64-pin set pin1 in && ox64-pin set pin2 in`, or use UART1 (`/dev/ttyS2`) / UART2 (`/dev/ttyS1`) while Wi-Fi is loaded. |
 
 ## Roadmap
 

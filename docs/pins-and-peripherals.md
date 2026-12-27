@@ -314,6 +314,9 @@ UART0 and leaves those two pins as inputs with pull-ups before starting D0.
 Linux can then use UART0 on any free pins:
 
 ```sh
+rmmod blwnet                  # free UART0 from the M0 Wi-Fi firmware (see below)
+ox64-pin set pin1 in          # header pin 1 (GPIO14), left muxed to UART0 by blwnet
+ox64-pin set pin2 in          # header pin 2 (GPIO15), left muxed to UART0 by blwnet
 ox64-pin set pin4 in
 ox64-pin set pin5 in
 ox64-pin set pin4 uart0-tx     # header pin 4 (GPIO12)
@@ -343,7 +346,10 @@ The `blwnet` Wi-Fi driver auto-loads at boot and replaces the M0 bootloader with
 the closed-source Wi-Fi firmware (`bl808-m0-fh.bin`), which reclaims UART0
 (`0x2000a000`, IRQ 28) and header pins 1 and 2 (GPIO14/15). Run `rmmod blwnet`
 to halt the M0 Wi-Fi firmware before using `/dev/ttyS3` (and `modprobe blwnet`
-to restore Wi-Fi). If you need a serial port while Wi-Fi is loaded, use UART1
+to restore Wi-Fi). `blwnet` leaves header pins 1 and 2 muxed to UART0, so after
+`rmmod blwnet` release them with `ox64-pin set pin1 in && ox64-pin set pin2 in`
+before routing `uart0-tx`/`uart0-rx` to other header pins. If you need a serial
+port while Wi-Fi is loaded, use UART1
 (`/dev/ttyS2`) or UART2 (`/dev/ttyS1`).
 
 ## Moving the Linux console
