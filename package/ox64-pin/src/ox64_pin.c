@@ -18,6 +18,8 @@
 #define GLB_BASE 0x20000000UL
 #define GLB_MAP_SIZE 0x1000UL
 #define GPIO_CFG0 0x8C4
+#define PARM_CFG0 0x510
+#define UART_SWAP_SHIFT 2
 #define UART_CFG1 0x154
 #define UART_CFG2 0x158
 
@@ -67,15 +69,62 @@ static pthread_t irq_thread;
 static int irq_thread_running;
 static int irq_wake[2] = { -1, -1 };
 
+#ifndef CONSOLE_PINS_DT
+#define CONSOLE_PINS_DT "/proc/device-tree/soc/pinctrl@0x200008C4/console-pins/pins"
+#endif
+
 /*
- * Never touched: SD card (0-5), unbonded (9-10), console (16-17),
- * card detect (19), SPI NOR (34-39). GPIO14/15 (header pins 1/2) are only
- * used for flashing at boot and can be selected afterwards.
+ * The device tree lists the console pins as NUL-terminated strings, e.g.
+ * "GPIO16\0GPIO17\0". Fall back to the default console if it is unavailable.
+ */
+static uint64_t console_pins(void)
+{
+	const uint64_t defaults = (1ULL << 16) | (1ULL << 17);
+	char buf[256];
+	uint64_t mask = 0;
+	ssize_t n;
+	int fd, i = 0;
+
+	fd = open(CONSOLE_PINS_DT, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return defaults;
+	do {
+		n = read(fd, buf, sizeof(buf));
+	} while (n < 0 && errno == EINTR);
+	close(fd);
+	if (n <= 0 || n == sizeof(buf))
+		return defaults;
+
+	while (i < n) {
+		int gpio = 0, digits = 0;
+
+		if (n - i < 5 || memcmp(buf + i, "GPIO", 4))
+			return defaults;
+		i += 4;
+		while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+			gpio = gpio * 10 + (buf[i++] - '0');
+			if (++digits > 2 || gpio >= GPIO_COUNT)
+				return defaults;
+		}
+		if (!digits || i >= n || buf[i] != '\0')
+			return defaults;
+		mask |= 1ULL << gpio;
+		i++;
+	}
+	return mask ? mask : defaults;
+}
+
+/*
+ * Never touched: SD card (0-5), unbonded (9-10), the console pins from the
+ * device tree, card detect (19), SPI NOR (34-39). GPIO14/15 (header pins 1/2)
+ * are only used for flashing at boot and can be selected afterwards.
  */
 static int reserved(int gpio)
 {
-	return gpio <= 5 || gpio == 9 || gpio == 10 || gpio == 16 ||
-	       gpio == 17 || gpio == 19 || (gpio >= 34 && gpio <= 39);
+	if (gpio <= 5 || gpio == 9 || gpio == 10 || gpio == 19 ||
+	    (gpio >= 34 && gpio <= 39))
+		return 1;
+	return (console_pins() >> gpio) & 1;
 }
 
 static int has_adc(int gpio)
@@ -175,19 +224,35 @@ static unsigned pin_func(int gpio)
 	return (PIN_CFG(gpio) & CFG_FUNC) >> 8;
 }
 
-static unsigned uart_reg(int gpio)
+/*
+ * Each GPIO maps to UART signal slot gpio % 12, unless its 12-pin group bit in
+ * GLB_PARM_CFG0[5:2] (uart_swap_set) is set, which rotates that group by 6.
+ */
+static unsigned uart_slot(int gpio)
 {
-	return ((gpio % 12) < 8 ? UART_CFG1 : UART_CFG2) / 4;
+	unsigned slot = (unsigned)(gpio % 12);
+	unsigned swap = (glb[PARM_CFG0 / 4] >> UART_SWAP_SHIFT) & 0xfU;
+
+	if (swap & (1U << (gpio / 12)))
+		slot = (slot + 6) % 12;
+	return slot;
 }
 
-static unsigned uart_shift(int gpio)
+static unsigned uart_reg_for_slot(unsigned slot)
 {
-	return ((gpio % 12) % 8) * 4;
+	return (slot < 8 ? UART_CFG1 : UART_CFG2) / 4;
+}
+
+static unsigned uart_shift_for_slot(unsigned slot)
+{
+	return (slot % 8) * 4;
 }
 
 static int uart_sig_of(int gpio)
 {
-	return (int)((glb[uart_reg(gpio)] >> uart_shift(gpio)) & 0xf);
+	unsigned slot = uart_slot(gpio);
+
+	return (int)((glb[uart_reg_for_slot(slot)] >> uart_shift_for_slot(slot)) & 0xf);
 }
 
 int ox64PinFunction(int gpio, int *uart_sig)
@@ -278,19 +343,19 @@ static int is_jtag(unsigned func)
 
 /*
  * UART slots 2 and 3: GPIO14/15 (header pins 1/2) share uart_sig slots with
- * GPIO26/27. After boot M0 still routes GPIO14/15 to UART0 for its log, so
- * the reference library refused 26/27 for UART. Instead, take GPIO14 or
- * GPIO15 off function 7 when it is the only thing in the way.
+ * GPIO26/27. Older M0 firmware, or a build that keeps the M0 log, leaves
+ * GPIO14/15 routed to UART0. Take GPIO14 or GPIO15 off function 7 when it
+ * is the only thing in the way.
  */
 static int flash_uart_partner(int gpio)
 {
-	int slot = gpio % 12;
+	unsigned slot = uart_slot(gpio);
 
 	if (gpio == 14 || gpio == 15)
 		return -1;
-	if (slot == 2 && pin_func(14) == FUNC_UART)
+	if (pin_func(14) == FUNC_UART && uart_slot(14) == slot)
 		return 14;
-	if (slot == 3 && pin_func(15) == FUNC_UART)
+	if (pin_func(15) == FUNC_UART && uart_slot(15) == slot)
 		return 15;
 	return -1;
 }
@@ -320,7 +385,7 @@ static int conflicts(int gpio, unsigned func, int sig, int ignore)
 		/* Shared uart_sig slot, or the same signal on two pins */
 		if (func == FUNC_UART && other_func == FUNC_UART) {
 			other_sig = uart_sig_of(other);
-			if (other % 12 == gpio % 12 || other_sig == sig)
+			if (uart_slot(other) == uart_slot(gpio) || other_sig == sig)
 				return 1;
 		}
 	}
@@ -488,10 +553,11 @@ int pinMode(int gpio, int mode)
 		cfg &= ~(CFG_FUNC | CFG_OE);
 		PIN_CFG(partner) = cfg | (FUNC_GPIO << 8);
 		fprintf(stderr,
-			"ox64-pin: note: GPIO%d (header pin %d) was UART0 for the M0 log; "
+			"ox64-pin: note: GPIO%d (header pin %d) was using a shared UART slot; "
 			"moved it to GPIO so GPIO%d can use UART slot %d. "
-			"The M0 log on header pins 1/2 stops until reset.\n",
-			partner, partner == 14 ? 1 : 2, gpio, gpio % 12);
+			"Any UART use of header pin %d stops until it is routed again.\n",
+			partner, partner == 14 ? 1 : 2, gpio, uart_slot(gpio),
+			partner == 14 ? 1 : 2);
 	}
 
 	if (is_i2c(func))
@@ -505,11 +571,28 @@ int pinMode(int gpio, int mode)
 		flags = CFG_IE;	/* as the emac-pins group in bl808.dtsi */
 
 	if (sig >= 0) {
-		uint32_t val = glb[uart_reg(gpio)];
+		unsigned slot = uart_slot(gpio);
+		unsigned i;
 
-		val &= ~(0xfU << uart_shift(gpio));
-		val |= (uint32_t)sig << uart_shift(gpio);
-		glb[uart_reg(gpio)] = val;
+		/*
+		 * Clear any other slot still holding the same signal to 0xf,
+		 * matching Bouffalo bflb_gpio_uart_init(): BL808 checks all 12
+		 * UART_CFG1/CFG2 slots for RX signal matches.
+		 */
+		for (i = 0; i < 12; i++) {
+			unsigned reg = uart_reg_for_slot(i);
+			unsigned shift = uart_shift_for_slot(i);
+			uint32_t val = glb[reg];
+
+			if (i == slot) {
+				val &= ~(0xfU << shift);
+				val |= (uint32_t)sig << shift;
+				glb[reg] = val;
+			} else if (((val >> shift) & 0xfU) == (uint32_t)sig) {
+				val |= 0xfU << shift;
+				glb[reg] = val;
+			}
+		}
 	}
 
 	cfg = PIN_CFG(gpio);

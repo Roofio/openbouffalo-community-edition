@@ -8,3 +8,30 @@ config BR2_TARGET_OBLFR
 
 	  https://github.com/openbouffalo/OBLFR
 
+
+config BR2_OX64_CONSOLE_TX
+	int "Ox64 UART3 console TX GPIO"
+	default 16
+	help
+	  BL808 GPIO number for the UART3 console TX pin (function 21).
+	  Valid values: 12, 16, 20, 24, 28, 32, 40.
+	  Default: GPIO16, header pin 32.
+
+config BR2_OX64_CONSOLE_RX
+	int "Ox64 UART3 console RX GPIO"
+	default 17
+	help
+	  BL808 GPIO number for the UART3 console RX pin (function 21).
+	  Valid values: 13, 17, 21, 25, 29, 33, 41.
+	  Default: GPIO17, header pin 31.
+
+	  After changing either console pin, rebuild linux, uboot and oblfr,
+	  and flash the new D0 firmware, bl808-firmware.bin and SD card.
+
+config BR2_OX64_KEEP_M0_UART0_LOG
+	bool "Keep M0 bootloader logging on UART0 after boot"
+	default n
+	help
+	  By default M0 prints its boot log and then releases UART0 to Linux
+	  (/dev/ttyS3). Enable this to keep the M0 debug log on header pins
+	  1 and 2 (GPIO14/15). Do not use /dev/ttyS3 from Linux in that case.

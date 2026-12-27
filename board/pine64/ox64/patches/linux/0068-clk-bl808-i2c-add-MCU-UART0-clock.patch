@@ -1,0 +1,57 @@
+From: Roofio <novaadage@gmail.com>
+Subject: [PATCH] clk: bl808-i2c: add MCU UART0 clock
+
+Add the MCU UART0 bus clock gate at 0x20000584 bit 16.
+
+---
+diff --git a/drivers/clk/clk-bl808-i2c.c b/drivers/clk/clk-bl808-i2c.c
+--- a/drivers/clk/clk-bl808-i2c.c
++++ b/drivers/clk/clk-bl808-i2c.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Bouffalo Lab BL808 clock driver for the I2C and SPI controllers of the MM
+- * and MCU domains, plus the MCU UART1 bus clock gate.
++ * and MCU domains, plus the MCU UART0 and UART1 bus clock gates.
+  *
+  * MM domain (0x30007000, 0x30007010, 0x30007018):
+  *   xtal 40 MHz -\
+@@ -21,6 +21,7 @@
+  *                 mux -> /1..32  -> gate ---> cgen bit 18 -> SPI0
+  *   PLL 160 MHz -/
+  *
++ *   xtal 40 MHz ----------------------------> cgen bit 16 -> UART0
+  *   xtal 40 MHz ----------------------------> cgen bit 17 -> UART1
+  *
+  * The rates of the bus clock and the PLL depend on what the boot firmware has
+@@ -57,12 +58,13 @@
+ #define MCU_SPI_CLK_SEL_XTAL	BIT(9)
+ 
+ /* MCU GLB cgen_cfg1 (0x20000584) */
++#define MCU_CGEN_UART0_BIT	16
+ #define MCU_CGEN_UART1_BIT	17
+ #define MCU_CGEN_SPI0_BIT	18
+ #define MCU_CGEN_I2C0_BIT	19
+ #define MCU_CGEN_I2C1_BIT	25
+ 
+-#define BL808_MCU_CLK_COUNT	4
++#define BL808_MCU_CLK_COUNT	5
+ 
+ struct bl808_i2c_clk_desc {
+ 	const char *name;
+@@ -247,6 +249,15 @@
+ 				     "failed to register mcu_uart1\n");
+ 	priv->data.hws[3] = hw;
+ 
++	hw = devm_clk_hw_register_gate_parent_data(dev, "mcu_uart0", &xtal, 0,
++						   cgen_cfg1,
++						   MCU_CGEN_UART0_BIT, 0,
++						   &priv->lock);
++	if (IS_ERR(hw))
++		return dev_err_probe(dev, PTR_ERR(hw),
++				     "failed to register mcu_uart0\n");
++	priv->data.hws[4] = hw;
++
+ 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+ 					   &priv->data);
+ }
