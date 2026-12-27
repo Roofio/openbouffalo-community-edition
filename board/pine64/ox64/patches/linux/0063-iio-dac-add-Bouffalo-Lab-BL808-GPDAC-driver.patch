@@ -1,0 +1,362 @@
+From 9177ed02a1be3cbebd426bf7389553a15d03a0eb Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 12:12:04 -0500
+Subject: [PATCH 63/66] iio: dac: add Bouffalo Lab BL808 GPDAC driver
+
+---
+ drivers/iio/dac/Kconfig       |   8 +
+ drivers/iio/dac/Makefile      |   1 +
+ drivers/iio/dac/bl808-gpdac.c | 313 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 322 insertions(+)
+ create mode 100644 drivers/iio/dac/bl808-gpdac.c
+
+diff --git a/drivers/iio/dac/Kconfig b/drivers/iio/dac/Kconfig
+index e0996dc..8909fb6 100644
+--- a/drivers/iio/dac/Kconfig
++++ b/drivers/iio/dac/Kconfig
+@@ -362,6 +362,14 @@ config AD8801
+ 	  To compile this driver as a module choose M here: the module will be called
+ 	  ad8801.
+ 
++config BL808_GPDAC
++	tristate "Bouffalo Lab BL808 GPDAC driver"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM && OF
++	help
++	  Say yes here to build support for channel A of the 10-bit general
++	  purpose DAC (GPDAC) of the Bouffalo Lab BL808 SoC.
++
+ config BD79703
+ 	tristate "ROHM Semiconductor BD79703 DAC driver"
+ 	depends on SPI
+diff --git a/drivers/iio/dac/Makefile b/drivers/iio/dac/Makefile
+index 3684cd5..8b3b9c7 100644
+--- a/drivers/iio/dac/Makefile
++++ b/drivers/iio/dac/Makefile
+@@ -35,6 +35,7 @@ obj-$(CONFIG_AD8460) += ad8460.o
+ obj-$(CONFIG_AD8801) += ad8801.o
+ obj-$(CONFIG_AD9739A) += ad9739a.o
+ obj-$(CONFIG_ADI_AXI_DAC) += adi-axi-dac.o
++obj-$(CONFIG_BL808_GPDAC) += bl808-gpdac.o
+ obj-$(CONFIG_BD79703) += rohm-bd79703.o
+ obj-$(CONFIG_CIO_DAC) += cio-dac.o
+ obj-$(CONFIG_DPOT_DAC) += dpot-dac.o
+diff --git a/drivers/iio/dac/bl808-gpdac.c b/drivers/iio/dac/bl808-gpdac.c
+new file mode 100644
+index 0000000..d246902
+--- /dev/null
++++ b/drivers/iio/dac/bl808-gpdac.c
+@@ -0,0 +1,313 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 general purpose DAC (GPDAC) IIO driver
++ *
++ * Only channel A (GPIO11) is exposed. Channel B is connected to the microSD
++ * interface. The pin function is selected from userspace with ox64-pin.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include <linux/iio/iio.h>
++
++#define GLB_DAC_CFG0		0x120
++#define DAC_A_RSTN		BIT(0)
++#define DAC_REF_EXTERNAL	BIT(8)
++
++#define GLB_DAC_CFG1		0x124
++#define DAC_A_EN		BIT(0)
++#define DAC_IOA_EN		BIT(1)
++#define DAC_A_RANGE		GENMASK(19, 18)
++#define DAC_A_OUTMUX		GENMASK(22, 20)
++#define DAC_RANGE_200_1800MV	3
++
++#define GLB_DAC_CFG3		0x12c
++#define DAC_A_DATA		GENMASK(25, 16)
++
++#define GLB_DIG_CLK_CFG0	0x250
++#define DIG_512K_DIV		GENMASK(22, 16)
++#define DIG_512K_EN		BIT(24)
++#define DIG_512K_COMP		BIT(25)
++#define DIG_CLK_SRC		GENMASK(29, 28)
++
++#define GLB_CGEN_CFG1		0x584
++#define CGEN_GPIP		BIT(2)
++
++#define GLB_GPIO11_CFG		(0x8c4 + 11 * 4)
++#define GPIO_FUNC		GENMASK(12, 8)
++#define GPIO_FUNC_ANALOG	10
++
++#define GPIP_GPDAC_CONFIG	0x40
++#define GPDAC_EN		BIT(0)
++#define GPDAC_MODE		GENMASK(10, 8)
++#define GPDAC_CH_A_SEL		GENMASK(19, 16)
++
++#define GPIP_GPDAC_DMA_CONFIG	0x44
++#define GPDAC_DMA_TX_EN		BIT(0)
++
++#define DAC_MAX			1023
++
++struct bl808_gpdac {
++	void __iomem *gpip;
++	void __iomem *glb;
++	struct mutex lock;
++};
++
++static void bl808_gpdac_update(void __iomem *reg, u32 mask, u32 val)
++{
++	writel((readl(reg) & ~mask) | (val & mask), reg);
++}
++
++static bool bl808_gpdac_enabled(struct bl808_gpdac *dac)
++{
++	return (readl(dac->glb + GLB_DAC_CFG1) & (DAC_A_EN | DAC_IOA_EN)) ==
++	       (DAC_A_EN | DAC_IOA_EN);
++}
++
++static void bl808_gpdac_disable(struct bl808_gpdac *dac)
++{
++	bl808_gpdac_update(dac->glb + GLB_DAC_CFG1, DAC_A_EN | DAC_IOA_EN, 0);
++	bl808_gpdac_update(dac->gpip + GPIP_GPDAC_CONFIG, GPDAC_EN, 0);
++}
++
++static int bl808_gpdac_enable(struct bl808_gpdac *dac)
++{
++	u32 clk, div;
++
++	if (FIELD_GET(GPIO_FUNC, readl(dac->glb + GLB_GPIO11_CFG)) !=
++	    GPIO_FUNC_ANALOG)
++		return -EBUSY;
++	if (bl808_gpdac_enabled(dac))
++		return 0;
++
++	/*
++	 * The source clock is shared with the digital 32 kHz clock. Keep the
++	 * current source and divide it to approximately 512 kHz.
++	 */
++	clk = readl(dac->glb + GLB_DIG_CLK_CFG0);
++	switch (FIELD_GET(DIG_CLK_SRC, clk)) {
++	case 0:	/* WiFi PLL, 32 MHz */
++		div = 63;
++		break;
++	case 2:	/* Audio PLL, 24.576 MHz */
++		div = 48;
++		break;
++	default:	/* Crystal, 40 MHz */
++		div = 78;
++		clk = (clk & ~DIG_CLK_SRC) | FIELD_PREP(DIG_CLK_SRC, 1);
++		break;
++	}
++	writel(clk & ~DIG_512K_EN, dac->glb + GLB_DIG_CLK_CFG0);
++	clk &= ~(DIG_512K_EN | DIG_512K_DIV | DIG_512K_COMP);
++	clk |= FIELD_PREP(DIG_512K_DIV, div - 1);
++	writel(clk, dac->glb + GLB_DIG_CLK_CFG0);
++	writel(clk | DIG_512K_EN, dac->glb + GLB_DIG_CLK_CFG0);
++
++	bl808_gpdac_update(dac->glb + GLB_DAC_CFG0,
++			   DAC_A_RSTN | DAC_REF_EXTERNAL, 0);
++	udelay(1);
++	bl808_gpdac_update(dac->glb + GLB_DAC_CFG0, DAC_A_RSTN, DAC_A_RSTN);
++
++	bl808_gpdac_update(dac->gpip + GPIP_GPDAC_DMA_CONFIG, GPDAC_DMA_TX_EN, 0);
++	bl808_gpdac_update(dac->gpip + GPIP_GPDAC_CONFIG,
++			   GPDAC_EN | GPDAC_MODE | GPDAC_CH_A_SEL, GPDAC_EN);
++	bl808_gpdac_update(dac->glb + GLB_DAC_CFG1,
++			   DAC_A_EN | DAC_IOA_EN | DAC_A_RANGE | DAC_A_OUTMUX,
++			   DAC_A_EN | DAC_IOA_EN |
++			   FIELD_PREP(DAC_A_RANGE, DAC_RANGE_200_1800MV));
++	return 0;
++}
++
++static int bl808_gpdac_read_raw(struct iio_dev *indio_dev,
++				struct iio_chan_spec const *chan,
++				int *val, int *val2, long mask)
++{
++	struct bl808_gpdac *dac = iio_priv(indio_dev);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		*val = FIELD_GET(DAC_A_DATA, readl(dac->glb + GLB_DAC_CFG3));
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		*val = 1600;
++		*val2 = DAC_MAX;
++		return IIO_VAL_FRACTIONAL;
++	case IIO_CHAN_INFO_OFFSET:
++		/* millivolts = (raw + offset) * scale; code 0 is 200 mV */
++		*val = 200 * DAC_MAX;
++		*val2 = 1600;
++		return IIO_VAL_FRACTIONAL;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int bl808_gpdac_write_raw(struct iio_dev *indio_dev,
++				 struct iio_chan_spec const *chan,
++				 int val, int val2, long mask)
++{
++	struct bl808_gpdac *dac = iio_priv(indio_dev);
++	int ret = 0;
++
++	if (mask != IIO_CHAN_INFO_RAW)
++		return -EINVAL;
++	if (val < 0 || val > DAC_MAX || val2)
++		return -EINVAL;
++
++	mutex_lock(&dac->lock);
++	if (FIELD_GET(GPIO_FUNC, readl(dac->glb + GLB_GPIO11_CFG)) !=
++	    GPIO_FUNC_ANALOG) {
++		ret = -EBUSY;
++	} else {
++		bl808_gpdac_update(dac->glb + GLB_DAC_CFG3, DAC_A_DATA,
++				   FIELD_PREP(DAC_A_DATA, val));
++		ret = bl808_gpdac_enable(dac);
++	}
++	mutex_unlock(&dac->lock);
++	return ret;
++}
++
++static ssize_t bl808_gpdac_read_powerdown(struct iio_dev *indio_dev,
++					  uintptr_t private,
++					  struct iio_chan_spec const *chan,
++					  char *buf)
++{
++	struct bl808_gpdac *dac = iio_priv(indio_dev);
++
++	return sysfs_emit(buf, "%d\n", !bl808_gpdac_enabled(dac));
++}
++
++static ssize_t bl808_gpdac_write_powerdown(struct iio_dev *indio_dev,
++					   uintptr_t private,
++					   struct iio_chan_spec const *chan,
++					   const char *buf, size_t len)
++{
++	struct bl808_gpdac *dac = iio_priv(indio_dev);
++	bool powerdown;
++	int ret;
++
++	ret = kstrtobool(buf, &powerdown);
++	if (ret)
++		return ret;
++
++	mutex_lock(&dac->lock);
++	if (powerdown)
++		bl808_gpdac_disable(dac);
++	else
++		ret = bl808_gpdac_enable(dac);
++	mutex_unlock(&dac->lock);
++
++	return ret ? ret : len;
++}
++
++static const struct iio_chan_spec_ext_info bl808_gpdac_ext_info[] = {
++	{
++		.name = "powerdown",
++		.shared = IIO_SEPARATE,
++		.read = bl808_gpdac_read_powerdown,
++		.write = bl808_gpdac_write_powerdown,
++	},
++	{ }
++};
++
++static const struct iio_chan_spec bl808_gpdac_channels[] = {
++	{
++		.type = IIO_VOLTAGE,
++		.indexed = 1,
++		.output = 1,
++		.channel = 0,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_SCALE) |
++				      BIT(IIO_CHAN_INFO_OFFSET),
++		.ext_info = bl808_gpdac_ext_info,
++	},
++};
++
++static const struct iio_info bl808_gpdac_info = {
++	.read_raw = bl808_gpdac_read_raw,
++	.write_raw = bl808_gpdac_write_raw,
++};
++
++static void __iomem *bl808_gpdac_map(struct platform_device *pdev,
++				     const char *name)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return IOMEM_ERR_PTR(-EINVAL);
++
++	/* GLB and GPIP are shared with other drivers. */
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
++	       IOMEM_ERR_PTR(-ENOMEM);
++}
++
++static int bl808_gpdac_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct iio_dev *indio_dev;
++	struct bl808_gpdac *dac;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*dac));
++	if (!indio_dev)
++		return -ENOMEM;
++	dac = iio_priv(indio_dev);
++	platform_set_drvdata(pdev, dac);
++
++	dac->gpip = bl808_gpdac_map(pdev, "gpip");
++	if (IS_ERR(dac->gpip))
++		return dev_err_probe(dev, PTR_ERR(dac->gpip), "failed to map GPIP\n");
++	dac->glb = bl808_gpdac_map(pdev, "glb");
++	if (IS_ERR(dac->glb))
++		return dev_err_probe(dev, PTR_ERR(dac->glb), "failed to map GLB\n");
++
++	ret = devm_mutex_init(dev, &dac->lock);
++	if (ret)
++		return ret;
++
++	bl808_gpdac_update(dac->glb + GLB_CGEN_CFG1, CGEN_GPIP, CGEN_GPIP);
++	bl808_gpdac_disable(dac);
++	bl808_gpdac_update(dac->glb + GLB_DAC_CFG3, DAC_A_DATA, 0);
++
++	indio_dev->name = "bl808-gpdac";
++	indio_dev->info = &bl808_gpdac_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = bl808_gpdac_channels;
++	indio_dev->num_channels = ARRAY_SIZE(bl808_gpdac_channels);
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static void bl808_gpdac_remove(struct platform_device *pdev)
++{
++	bl808_gpdac_disable(platform_get_drvdata(pdev));
++}
++
++static const struct of_device_id bl808_gpdac_of_match[] = {
++	{ .compatible = "bflb,bl808-gpdac" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_gpdac_of_match);
++
++static struct platform_driver bl808_gpdac_driver = {
++	.probe = bl808_gpdac_probe,
++	.remove = bl808_gpdac_remove,
++	.shutdown = bl808_gpdac_remove,
++	.driver = {
++		.name = "bl808-gpdac",
++		.of_match_table = bl808_gpdac_of_match,
++	},
++};
++module_platform_driver(bl808_gpdac_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 GPDAC driver");
++MODULE_LICENSE("GPL");

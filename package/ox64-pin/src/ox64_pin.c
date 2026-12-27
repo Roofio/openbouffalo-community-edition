@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "ox64_pin.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
@@ -252,9 +253,8 @@ static int mode_function(int mode, unsigned *func, int *sig)
 		*sig = mode - PIN_UART0_RTS;
 		return 0;
 	case PIN_DAC:
-		/* GPDAC output is not a plain pin mux; left to issue K. */
-		errno = ENODEV;
-		return -1;
+		*func = FUNC_ANALOG;
+		return 0;
 	case PIN_SDH: case PIN_FLASH:
 	case PIN_CAM: case PIN_MM_UART:
 		errno = ENODEV;
@@ -313,6 +313,10 @@ static int conflicts(int gpio, unsigned func, int sig, int ignore)
 		if ((func == FUNC_SPI0 || func == FUNC_SPI1) &&
 		    other_func == func && gpio % 4 == 2 && other % 4 == 2)
 			return 1;
+		/* PDM data inputs: GPIO % 3 == 0 is PDM_0, == 1 is PDM_1 */
+		if (func == FUNC_PDM && other_func == FUNC_PDM &&
+		    gpio % 3 != 2 && other % 3 == gpio % 3)
+			return 1;
 		/* Shared uart_sig slot, or the same signal on two pins */
 		if (func == FUNC_UART && other_func == FUNC_UART) {
 			other_sig = uart_sig_of(other);
@@ -346,9 +350,70 @@ static int peripheral_drives(unsigned func, int gpio, int sig)
 		return gpio % 4 != 2;			/* not MISO */
 	if (func == FUNC_I2S)
 		return gpio % 4 != 2;			/* not DI */
+	if (func == FUNC_PDM)
+		return gpio % 3 == 2;			/* PDM clock */
 	if (is_jtag(func))
 		return gpio % 4 == 3;			/* TDO */
 	return 1;	/* I2C, PWM, PDM: may drive */
+}
+
+/*
+ * GPIO11 (header pin 29) is both GPDAC channel A and an ADC input.
+ * Turn the DAC off before using the pin for anything else.
+ */
+static int dac_powerdown(int gpio)
+{
+	DIR *dir;
+	struct dirent *ent;
+	int ret = 0, saved = 0;
+
+	if (gpio != 11)
+		return 0;
+	dir = opendir("/sys/bus/iio/devices");
+	if (!dir)
+		return errno == ENOENT ? 0 : -1;
+
+	while ((ent = readdir(dir)) != NULL) {
+		char path[320], name[64];
+		FILE *f;
+
+		if (strncmp(ent->d_name, "iio:device", 10))
+			continue;
+		snprintf(path, sizeof(path), "/sys/bus/iio/devices/%.32s/name",
+			 ent->d_name);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (!fgets(name, sizeof(name), f))
+			name[0] = 0;
+		fclose(f);
+		name[strcspn(name, "\n")] = 0;
+		if (strcmp(name, "bl808-gpdac"))
+			continue;
+
+		snprintf(path, sizeof(path),
+			 "/sys/bus/iio/devices/%.32s/out_voltage0_powerdown",
+			 ent->d_name);
+		f = fopen(path, "w");
+		if (!f) {
+			ret = -1;
+			saved = errno;
+			break;
+		}
+		if (fputs("1\n", f) < 0) {
+			ret = -1;
+			saved = errno;
+		}
+		if (fclose(f) < 0 && !ret) {
+			ret = -1;
+			saved = errno;
+		}
+		break;
+	}
+	closedir(dir);
+	if (ret)
+		errno = saved;
+	return ret;
 }
 
 int pinMode(int gpio, int mode)
@@ -380,6 +445,8 @@ int pinMode(int gpio, int mode)
 		else
 			f |= GPIO_V2_LINE_FLAG_BIAS_DISABLED;
 
+		if (dac_powerdown(gpio) < 0)
+			return -1;
 		detachInterrupt(gpio);
 		release_line(gpio);
 		line_fd[gpio] = request_line(gpio, f);
@@ -389,6 +456,10 @@ int pinMode(int gpio, int mode)
 		return 0;
 	}
 
+	if (mode == PIN_DAC && gpio != 11) {
+		errno = ENOTSUP;
+		return -1;
+	}
 	if (mode_function(mode, &func, &sig) < 0)
 		return -1;
 	if (!(supported[gpio] & (1U << func)) ||
@@ -404,6 +475,8 @@ int pinMode(int gpio, int mode)
 	}
 
 	/* Hold the line while writing, so nobody else can take it meanwhile */
+	if (mode != PIN_DAC && dac_powerdown(gpio) < 0)
+		return -1;
 	detachInterrupt(gpio);
 	release_line(gpio);
 	fd = request_line(gpio, GPIO_V2_LINE_FLAG_INPUT);
@@ -584,7 +657,7 @@ int attachInterrupt(int gpio, void (*callback)(int gpio, int edge, void *arg),
 		errno = EINVAL;
 		return -1;
 	}
-	if (check_irq_args(gpio, mode) < 0)
+	if (check_irq_args(gpio, mode) < 0 || dac_powerdown(gpio) < 0)
 		return -1;
 
 	pthread_mutex_lock(&irq_lock);
@@ -651,7 +724,7 @@ int ox64WaitForEdge(int gpio, int mode, int timeout_ms)
 	struct gpio_v2_line_event ev;
 	int fd, r, ret;
 
-	if (check_irq_args(gpio, mode) < 0)
+	if (check_irq_args(gpio, mode) < 0 || dac_powerdown(gpio) < 0)
 		return -1;
 
 	pthread_mutex_lock(&irq_lock);

@@ -1,0 +1,650 @@
+From b9032cb458b684aed1ab125be686819c8c98c4c8 Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 12:12:04 -0500
+Subject: [PATCH 65/66] ASoC: add Bouffalo Lab BL808 I2S and PDM driver
+
+---
+ sound/soc/Kconfig       |   9 +
+ sound/soc/Makefile      |   3 +
+ sound/soc/bl808-audio.c | 602 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 614 insertions(+)
+ create mode 100644 sound/soc/bl808-audio.c
+
+diff --git a/sound/soc/Kconfig b/sound/soc/Kconfig
+index ce74818..3f01ba4 100644
+--- a/sound/soc/Kconfig
++++ b/sound/soc/Kconfig
+@@ -151,5 +151,14 @@ source "sound/soc/sdw_utils/Kconfig"
+ # generic frame-work
+ source "sound/soc/generic/Kconfig"
+ 
++config SND_SOC_BL808
++	tristate "Bouffalo Lab BL808 I2S and PDM audio"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM && OF && COMMON_CLK
++	select COMMON_CLK_BL808_AUDIO
++	help
++	  ALSA SoC driver for the BL808 I2S controller and PDM microphone
++	  input. Each controller registers its own sound card.
++
+ endif	# SND_SOC
+ 
+diff --git a/sound/soc/Makefile b/sound/soc/Makefile
+index 462322c..df84c28 100644
+--- a/sound/soc/Makefile
++++ b/sound/soc/Makefile
+@@ -83,3 +83,6 @@ obj-$(CONFIG_SND_SOC)	+= ux500/
+ obj-$(CONFIG_SND_SOC)	+= xilinx/
+ obj-$(CONFIG_SND_SOC)	+= xtensa/
+ obj-$(CONFIG_SND_SOC)	+= sdw_utils/
++
++snd-soc-bl808-audio-y := bl808-audio.o
++obj-$(CONFIG_SND_SOC_BL808) += snd-soc-bl808-audio.o
+diff --git a/sound/soc/bl808-audio.c b/sound/soc/bl808-audio.c
+new file mode 100644
+index 0000000..0fa6806
+--- /dev/null
++++ b/sound/soc/bl808-audio.c
+@@ -0,0 +1,602 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 I2S and PDM audio, using interrupt-driven FIFO transfers.
++ *
++ * Pins are selected at runtime with ox64-pin. External codecs and microphones
++ * need no control interface, so each controller registers a card with the
++ * ASoC dummy codec.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++#include <linux/unaligned.h>
++
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#define AUDIO_CLK		24576000
++#define AUDIO_BUFFER_SIZE	(32 * 1024)
++
++/* I2S */
++#define I2S_CONFIG		0x00
++#define I2S_MASTER		BIT(0)
++#define I2S_TX_EN		BIT(2)
++#define I2S_RX_EN		BIT(3)
++#define I2S_FRAME_16		FIELD_PREP(GENMASK(13, 12), 1)
++#define I2S_DATA_16		FIELD_PREP(GENMASK(15, 14), 1)
++#define I2S_OFFSET_EN		BIT(25)	/* standard I2S: one BCLK delay */
++
++#define I2S_INT_STS		0x04
++#define I2S_TX_STATUS		BIT(0)
++#define I2S_RX_STATUS		BIT(1)
++#define I2S_INT_MASK_ALL	GENMASK(10, 8)
++#define I2S_TX_MASK		BIT(8)
++#define I2S_RX_MASK		BIT(9)
++#define I2S_TX_INT_EN		BIT(24)
++#define I2S_RX_INT_EN		BIT(25)
++
++#define I2S_BCLK_CONFIG		0x10
++#define I2S_FIFO_CONFIG_0	0x80
++#define I2S_TX_CLEAR		BIT(2)
++#define I2S_RX_CLEAR		BIT(3)
++#define I2S_LR_MERGE		BIT(8)
++#define I2S_FIFO_CONFIG_1	0x84
++#define I2S_TX_FREE		GENMASK(4, 0)
++#define I2S_RX_COUNT		GENMASK(12, 8)
++#define I2S_WDATA		0x88
++#define I2S_RDATA		0x8c
++#define I2S_IO_CONFIG		0xfc
++#define I2S_FIFO_DEPTH		16
++
++/* PDM, relative to 0x2000ac00 */
++#define PDM_TOP			0x00
++#define PDM_CLK_EN		BIT(0)
++#define PDM_RATE		GENMASK(30, 28)
++#define PDM_ITF			0x04
++#define PDM_ITF_EN		BIT(30)
++#define PDM_DAC_0		0x10
++#define PDM_SRC_CH0		BIT(12)
++#define PDM_SRC_CH1		BIT(15)
++#define PDM_PDM_0		0x1c
++#define PDM_RX_CTRL		0x80
++#define PDM_RX_FLUSH		BIT(0)
++#define PDM_RX_INT_EN		BIT(3)
++#define PDM_RX_CH		GENMASK(10, 8)
++#define PDM_RX_TRIGGER		GENMASK(21, 16)
++#define PDM_RX_MODE		GENMASK(25, 24)
++#define PDM_RX_STATUS		0x84
++#define PDM_RX_COUNT		GENMASK(21, 16)
++#define PDM_RX_DATA		0x88
++#define PDM_FIFO_DEPTH		32
++
++#define I2S_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | \
++			 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 | \
++			 SNDRV_PCM_RATE_96000)
++#define PDM_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | \
++			 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000)
++
++struct bl808_audio_stream {
++	struct snd_pcm_substream *substream;
++	unsigned int pos;
++	unsigned int period_pos;
++	unsigned int rate;
++	unsigned int channels;
++	bool running;
++};
++
++struct bl808_audio {
++	struct device *dev;
++	void __iomem *base;
++	bool pdm;
++	int irq;
++	spinlock_t lock;
++	struct bl808_audio_stream stream[2];
++
++	struct snd_soc_card card;
++	struct snd_soc_dai_link link;
++	struct snd_soc_dai_link_component cpu;
++};
++
++static void bl808_audio_advance(struct bl808_audio_stream *s, bool *elapsed)
++{
++	struct snd_pcm_runtime *rt = s->substream->runtime;
++
++	if (++s->pos >= rt->buffer_size)
++		s->pos = 0;
++	if (++s->period_pos >= rt->period_size) {
++		s->period_pos = 0;
++		*elapsed = true;
++	}
++}
++
++static void bl808_i2s_tx(struct bl808_audio *au, bool *elapsed)
++{
++	struct bl808_audio_stream *s = &au->stream[SNDRV_PCM_STREAM_PLAYBACK];
++	unsigned int n, i;
++
++	n = FIELD_GET(I2S_TX_FREE, readl(au->base + I2S_FIFO_CONFIG_1));
++	n = min_t(unsigned int, n, I2S_FIFO_DEPTH);
++	for (i = 0; i < n; i++) {
++		const u8 *p = s->substream->runtime->dma_area +
++			      s->pos * s->channels * 2;
++		u16 left = get_unaligned_le16(p);
++		u16 right = s->channels == 2 ? get_unaligned_le16(p + 2) : left;
++
++		writel(left | ((u32)right << 16), au->base + I2S_WDATA);
++		bl808_audio_advance(s, elapsed);
++	}
++}
++
++static void bl808_i2s_rx(struct bl808_audio *au, bool *elapsed)
++{
++	struct bl808_audio_stream *s = &au->stream[SNDRV_PCM_STREAM_CAPTURE];
++	unsigned int n, i;
++
++	n = FIELD_GET(I2S_RX_COUNT, readl(au->base + I2S_FIFO_CONFIG_1));
++	n = min_t(unsigned int, n, I2S_FIFO_DEPTH);
++	for (i = 0; i < n; i++) {
++		u8 *p = s->substream->runtime->dma_area +
++			s->pos * s->channels * 2;
++		u32 val = readl(au->base + I2S_RDATA);
++
++		put_unaligned_le16(val & 0xffff, p);
++		if (s->channels == 2)
++			put_unaligned_le16(val >> 16, p + 2);
++		bl808_audio_advance(s, elapsed);
++	}
++}
++
++static void bl808_pdm_rx(struct bl808_audio *au, bool *elapsed)
++{
++	struct bl808_audio_stream *s = &au->stream[SNDRV_PCM_STREAM_CAPTURE];
++	unsigned int n, i, ch;
++
++	n = FIELD_GET(PDM_RX_COUNT, readl(au->base + PDM_RX_STATUS));
++	n = min_t(unsigned int, n, PDM_FIFO_DEPTH) / s->channels;
++	for (i = 0; i < n; i++) {
++		u8 *p = s->substream->runtime->dma_area +
++			s->pos * s->channels * 2;
++
++		for (ch = 0; ch < s->channels; ch++)
++			put_unaligned_le16(readl(au->base + PDM_RX_DATA) & 0xffff,
++					   p + ch * 2);
++		bl808_audio_advance(s, elapsed);
++	}
++}
++
++static void bl808_i2s_update_irq(struct bl808_audio *au)
++{
++	u32 val = I2S_INT_MASK_ALL;
++
++	if (au->stream[SNDRV_PCM_STREAM_PLAYBACK].running) {
++		val &= ~I2S_TX_MASK;
++		val |= I2S_TX_INT_EN;
++	}
++	if (au->stream[SNDRV_PCM_STREAM_CAPTURE].running) {
++		val &= ~I2S_RX_MASK;
++		val |= I2S_RX_INT_EN;
++	}
++	writel(val, au->base + I2S_INT_STS);
++}
++
++static irqreturn_t bl808_audio_irq(int irq, void *data)
++{
++	struct bl808_audio *au = data;
++	struct bl808_audio_stream *tx = &au->stream[SNDRV_PCM_STREAM_PLAYBACK];
++	struct bl808_audio_stream *rx = &au->stream[SNDRV_PCM_STREAM_CAPTURE];
++	bool elapsed[2] = { false, false };
++	bool handled = false;
++	unsigned long flags;
++	u32 status;
++
++	spin_lock_irqsave(&au->lock, flags);
++	if (au->pdm) {
++		status = readl(au->base + PDM_RX_STATUS);
++		if (rx->running && FIELD_GET(PDM_RX_COUNT, status) >= rx->channels) {
++			bl808_pdm_rx(au, &elapsed[1]);
++			handled = true;
++		}
++	} else {
++		status = readl(au->base + I2S_INT_STS);
++		if (tx->running && (status & I2S_TX_STATUS)) {
++			bl808_i2s_tx(au, &elapsed[0]);
++			handled = true;
++		}
++		if (rx->running && (status & I2S_RX_STATUS)) {
++			bl808_i2s_rx(au, &elapsed[1]);
++			handled = true;
++		}
++	}
++	spin_unlock_irqrestore(&au->lock, flags);
++
++	if (elapsed[0])
++		snd_pcm_period_elapsed(tx->substream);
++	if (elapsed[1])
++		snd_pcm_period_elapsed(rx->substream);
++
++	return handled ? IRQ_HANDLED : IRQ_NONE;
++}
++
++static void bl808_i2s_clear(struct bl808_audio *au, u32 bits)
++{
++	writel(I2S_LR_MERGE | bits, au->base + I2S_FIFO_CONFIG_0);
++	writel(I2S_LR_MERGE, au->base + I2S_FIFO_CONFIG_0);
++}
++
++static void bl808_audio_start(struct bl808_audio *au, int dir)
++{
++	struct bl808_audio_stream *s = &au->stream[dir];
++	bool elapsed = false;
++
++	s->running = true;
++	if (au->pdm) {
++		u32 rate, ch = s->channels == 2 ? 3 : 1;
++
++		switch (s->rate) {
++		case 8000:
++			rate = 0;
++			break;
++		case 16000:
++			rate = 1;
++			break;
++		case 32000:
++			rate = 3;
++			break;
++		default:
++			rate = 4;
++			break;
++		}
++		writel(PDM_CLK_EN | FIELD_PREP(PDM_RATE, rate) |
++		       (readl(au->base + PDM_TOP) & ~PDM_RATE & ~PDM_CLK_EN),
++		       au->base + PDM_TOP);
++
++		/* Mono: PDM_0 left. Stereo: PDM_0 left and right. */
++		writel((readl(au->base + PDM_DAC_0) & ~(PDM_SRC_CH0 | PDM_SRC_CH1)) |
++		       (s->channels == 2 ? PDM_SRC_CH0 | PDM_SRC_CH1 : PDM_SRC_CH0),
++		       au->base + PDM_DAC_0);
++		writel(ch | (1 << 6), au->base + PDM_PDM_0);
++		writel(PDM_RX_FLUSH, au->base + PDM_RX_CTRL);
++		writel((1 << 16) | (2 << 19) | PDM_ITF_EN | ch,
++		       au->base + PDM_ITF);
++		/* 16-bit samples in bits 15:0 */
++		writel(FIELD_PREP(PDM_RX_MODE, 3) |
++		       FIELD_PREP(PDM_RX_TRIGGER, 7) |
++		       FIELD_PREP(PDM_RX_CH, ch) | PDM_RX_INT_EN,
++		       au->base + PDM_RX_CTRL);
++		return;
++	}
++
++	{
++		u32 cfg = readl(au->base + I2S_CONFIG);
++		u32 half;
++
++		if (!(cfg & I2S_MASTER)) {
++			half = AUDIO_CLK / (s->rate * 32) / 2;
++			writel(((half - 1) << 16) | (half - 1),
++			       au->base + I2S_BCLK_CONFIG);
++			writel((7 << 24) | (7 << 16),
++			       au->base + I2S_FIFO_CONFIG_1);
++			writel(0, au->base + I2S_IO_CONFIG);
++			cfg = I2S_FRAME_16 | I2S_DATA_16 | I2S_OFFSET_EN;
++		}
++
++		if (dir == SNDRV_PCM_STREAM_PLAYBACK) {
++			bl808_i2s_clear(au, I2S_TX_CLEAR);
++			bl808_i2s_tx(au, &elapsed);
++			cfg |= I2S_TX_EN;
++		} else {
++			bl808_i2s_clear(au, I2S_RX_CLEAR);
++			cfg |= I2S_RX_EN;
++		}
++		writel(cfg | I2S_MASTER, au->base + I2S_CONFIG);
++		bl808_i2s_update_irq(au);
++	}
++}
++
++static void bl808_audio_stop(struct bl808_audio *au, int dir)
++{
++	struct bl808_audio_stream *s = &au->stream[dir];
++	u32 cfg;
++
++	if (!s->running)
++		return;
++	s->running = false;
++
++	if (au->pdm) {
++		writel(0, au->base + PDM_RX_CTRL);
++		writel(0, au->base + PDM_ITF);
++		writel(0, au->base + PDM_PDM_0);
++		writel(readl(au->base + PDM_TOP) & ~PDM_CLK_EN,
++		       au->base + PDM_TOP);
++		return;
++	}
++
++	bl808_i2s_update_irq(au);
++	cfg = readl(au->base + I2S_CONFIG);
++	cfg &= ~(dir == SNDRV_PCM_STREAM_PLAYBACK ? I2S_TX_EN : I2S_RX_EN);
++	if (!(cfg & (I2S_TX_EN | I2S_RX_EN)))
++		cfg &= ~I2S_MASTER;
++	writel(cfg, au->base + I2S_CONFIG);
++}
++
++static const struct snd_pcm_hardware bl808_pcm_hw = {
++	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_MMAP |
++		SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_BLOCK_TRANSFER |
++		SNDRV_PCM_INFO_PAUSE,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.channels_min = 1,
++	.channels_max = 2,
++	.period_bytes_min = 128,
++	.period_bytes_max = AUDIO_BUFFER_SIZE / 2,
++	.periods_min = 2,
++	.periods_max = 128,
++	.buffer_bytes_max = AUDIO_BUFFER_SIZE,
++	.fifo_size = I2S_FIFO_DEPTH * 4,
++};
++
++/*
++ * snd_soc_register_card() stores the card in the device's driver data.
++ * Both I2S and PDM embed that card in struct bl808_audio.
++ */
++static struct bl808_audio *bl808_audio_from_dev(struct device *dev)
++{
++	struct snd_soc_card *card = dev_get_drvdata(dev);
++
++	return container_of(card, struct bl808_audio, card);
++}
++
++static int bl808_pcm_open(struct snd_soc_component *component,
++			  struct snd_pcm_substream *substream)
++{
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
++	struct bl808_audio_stream *s = &au->stream[substream->stream];
++
++	snd_soc_set_runtime_hwparams(substream, &bl808_pcm_hw);
++	s->substream = substream;
++	return 0;
++}
++
++static int bl808_pcm_close(struct snd_soc_component *component,
++			   struct snd_pcm_substream *substream)
++{
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
++	struct bl808_audio_stream *s = &au->stream[substream->stream];
++	unsigned long flags;
++
++	spin_lock_irqsave(&au->lock, flags);
++	bl808_audio_stop(au, substream->stream);
++	s->substream = NULL;
++	spin_unlock_irqrestore(&au->lock, flags);
++	/* Wait for an interrupt handler that may still notify ALSA. */
++	synchronize_irq(au->irq);
++	return 0;
++}
++
++static int bl808_pcm_hw_params(struct snd_soc_component *component,
++			       struct snd_pcm_substream *substream,
++			       struct snd_pcm_hw_params *params)
++{
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
++	struct bl808_audio_stream *s = &au->stream[substream->stream];
++	struct bl808_audio_stream *other = &au->stream[!substream->stream];
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&au->lock, flags);
++	if (other->running && other->rate != params_rate(params)) {
++		ret = -EBUSY;
++	} else {
++		s->rate = params_rate(params);
++		s->channels = params_channels(params);
++	}
++	spin_unlock_irqrestore(&au->lock, flags);
++	return ret;
++}
++
++static int bl808_pcm_prepare(struct snd_soc_component *component,
++			     struct snd_pcm_substream *substream)
++{
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
++	struct bl808_audio_stream *s = &au->stream[substream->stream];
++	unsigned long flags;
++
++	spin_lock_irqsave(&au->lock, flags);
++	s->pos = 0;
++	s->period_pos = 0;
++	spin_unlock_irqrestore(&au->lock, flags);
++	return 0;
++}
++
++static int bl808_pcm_trigger(struct snd_soc_component *component,
++			     struct snd_pcm_substream *substream, int cmd)
++{
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
++	struct bl808_audio_stream *s = &au->stream[substream->stream];
++	struct bl808_audio_stream *other = &au->stream[!substream->stream];
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&au->lock, flags);
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		if (other->running && other->rate != s->rate)
++			ret = -EBUSY;
++		else if (!s->running)
++			bl808_audio_start(au, substream->stream);
++		break;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		bl808_audio_stop(au, substream->stream);
++		break;
++	default:
++		ret = -EINVAL;
++	}
++	spin_unlock_irqrestore(&au->lock, flags);
++	return ret;
++}
++
++static snd_pcm_uframes_t bl808_pcm_pointer(struct snd_soc_component *component,
++					   struct snd_pcm_substream *substream)
++{
++	struct bl808_audio *au = bl808_audio_from_dev(component->dev);
++
++	return READ_ONCE(au->stream[substream->stream].pos);
++}
++
++static int bl808_pcm_construct(struct snd_soc_component *component,
++			       struct snd_soc_pcm_runtime *rtd)
++{
++	snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_VMALLOC,
++				       NULL, AUDIO_BUFFER_SIZE,
++				       AUDIO_BUFFER_SIZE);
++	return 0;
++}
++
++static const struct snd_soc_component_driver bl808_audio_component = {
++	.open = bl808_pcm_open,
++	.close = bl808_pcm_close,
++	.hw_params = bl808_pcm_hw_params,
++	.prepare = bl808_pcm_prepare,
++	.trigger = bl808_pcm_trigger,
++	.pointer = bl808_pcm_pointer,
++	.pcm_construct = bl808_pcm_construct,
++};
++
++static struct snd_soc_dai_driver bl808_i2s_dai = {
++	.name = "bl808-i2s",
++	.playback = {
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = I2S_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.capture = {
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = I2S_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++};
++
++static struct snd_soc_dai_driver bl808_pdm_dai = {
++	.name = "bl808-pdm",
++	.capture = {
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = PDM_RATES,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++};
++
++static int bl808_audio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct snd_soc_dai_driver *dai;
++	struct bl808_audio *au;
++	struct clk *clk;
++	int irq, ret;
++
++	au = devm_kzalloc(dev, sizeof(*au), GFP_KERNEL);
++	if (!au)
++		return -ENOMEM;
++	au->dev = dev;
++	au->pdm = of_device_is_compatible(dev->of_node, "bflb,bl808-pdm");
++	spin_lock_init(&au->lock);
++	platform_set_drvdata(pdev, au);
++
++	au->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(au->base))
++		return PTR_ERR(au->base);
++
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to get clock\n");
++
++	if (au->pdm) {
++		writel(0, au->base + PDM_RX_CTRL);
++		writel(0, au->base + PDM_ITF);
++		writel(0, au->base + PDM_PDM_0);
++	} else {
++		writel(I2S_INT_MASK_ALL, au->base + I2S_INT_STS);
++		writel(0, au->base + I2S_CONFIG);
++		bl808_i2s_clear(au, I2S_TX_CLEAR | I2S_RX_CLEAR);
++	}
++
++	irq = platform_get_irq(pdev, 0);
++	au->irq = irq;
++	if (irq < 0)
++		return irq;
++	ret = devm_request_irq(dev, irq, bl808_audio_irq, IRQF_SHARED,
++			       dev_name(dev), au);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request interrupt\n");
++
++	dai = au->pdm ? &bl808_pdm_dai : &bl808_i2s_dai;
++	ret = devm_snd_soc_register_component(dev, &bl808_audio_component,
++					      dai, 1);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register component\n");
++
++	au->cpu.of_node = dev->of_node;
++	au->cpu.dai_name = dai->name;
++	au->link.name = au->pdm ? "BL808 PDM" : "BL808 I2S";
++	au->link.stream_name = au->link.name;
++	au->link.cpus = &au->cpu;
++	au->link.num_cpus = 1;
++	au->link.platforms = &au->cpu;
++	au->link.num_platforms = 1;
++	au->link.codecs = &snd_soc_dummy_dlc;
++	au->link.num_codecs = 1;
++	au->link.dai_fmt = (au->pdm ? SND_SOC_DAIFMT_PDM : SND_SOC_DAIFMT_I2S) |
++			   SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_BP_FP;
++
++	au->card.name = au->pdm ? "Ox64PDM" : "Ox64I2S";
++	au->card.dev = dev;
++	au->card.owner = THIS_MODULE;
++	au->card.dai_link = &au->link;
++	au->card.num_links = 1;
++
++	return devm_snd_soc_register_card(dev, &au->card);
++}
++
++static void bl808_audio_remove(struct platform_device *pdev)
++{
++	struct bl808_audio *au = bl808_audio_from_dev(&pdev->dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&au->lock, flags);
++	bl808_audio_stop(au, SNDRV_PCM_STREAM_PLAYBACK);
++	bl808_audio_stop(au, SNDRV_PCM_STREAM_CAPTURE);
++	spin_unlock_irqrestore(&au->lock, flags);
++}
++
++static const struct of_device_id bl808_audio_of_match[] = {
++	{ .compatible = "bflb,bl808-i2s" },
++	{ .compatible = "bflb,bl808-pdm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_audio_of_match);
++
++static struct platform_driver bl808_audio_driver = {
++	.probe = bl808_audio_probe,
++	.remove = bl808_audio_remove,
++	.shutdown = bl808_audio_remove,
++	.driver = {
++		.name = "bl808-audio",
++		.of_match_table = bl808_audio_of_match,
++	},
++};
++module_platform_driver(bl808_audio_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 I2S and PDM audio driver");
++MODULE_LICENSE("GPL");

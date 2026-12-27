@@ -1,0 +1,85 @@
+From b831532b0ef0aea82675816eca6feb714af87789 Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 12:12:04 -0500
+Subject: [PATCH 66/66] riscv: dts: bouffalolab: enable GPDAC, I2S and PDM on
+ Ox64
+
+---
+ .../dts/bouffalolab/bl808-pine64-ox64.dts     | 21 ++++++++++++
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi    | 34 +++++++++++++++++++
+ 2 files changed, 55 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+index 3c130b2..a123e9e 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
+@@ -216,3 +216,24 @@
+ &enet0 {
+ 	status = "okay";
+ };
++
++/*
++ * GPDAC channel A: GPIO11 = header pin 29. The pin is shared with ADC
++ * channel 3; the DAC output stays off until userspace writes a value.
++ */
++&gpdac {
++	status = "okay";
++};
++
++/* I2S and PDM pins are selected at runtime with ox64-pin. */
++&audio_clk {
++	status = "okay";
++};
++
++&i2s {
++	status = "okay";
++};
++
++&pdm {
++	status = "okay";
++};
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index a39918b..f21c273 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -230,6 +230,40 @@
+ 			status = "disabled";
+ 		};
+ 
++		gpdac: dac@20002000 {
++			compatible = "bflb,bl808-gpdac";
++			reg = <0x20002000 0x400>, <0x20000000 0x1000>;
++			reg-names = "gpip", "glb";
++			status = "disabled";
++		};
++
++		audio_clk: clock-controller@20008750 {
++			compatible = "bflb,bl808-audio-clk";
++			reg = <0x20008750 0x24>, <0x20000000 0x1000>;
++			reg-names = "pll", "glb";
++			clocks = <&xtal>;
++			#clock-cells = <1>;
++			status = "disabled";
++		};
++
++		i2s: i2s@2000ab00 {
++			compatible = "bflb,bl808-i2s";
++			reg = <0x2000ab00 0x100>;
++			interrupts-extended = <&m0ic 40>;
++			clocks = <&audio_clk 0>;
++			#sound-dai-cells = <0>;
++			status = "disabled";
++		};
++
++		pdm: pdm@2000ac00 {
++			compatible = "bflb,bl808-pdm";
++			reg = <0x2000ac00 0x100>;
++			interrupts-extended = <&m0ic 22>;
++			clocks = <&audio_clk 1>;
++			#sound-dai-cells = <0>;
++			status = "disabled";
++		};
++
+ 		sdhci0: sdhci@20060000 {
+ 			compatible = "bflb,bl808-sdhci";
+ 			reg = <0x20060000 0x100>;

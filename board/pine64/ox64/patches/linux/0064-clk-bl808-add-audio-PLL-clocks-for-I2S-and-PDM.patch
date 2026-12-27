@@ -1,0 +1,236 @@
+From 637c3bb5a83cd43bee48348286a1417f83c2a661 Mon Sep 17 00:00:00 2001
+From: Roofio <novaadage@gmail.com>
+Date: Sun, 27 Dec 2026 12:12:04 -0500
+Subject: [PATCH 64/66] clk: bl808: add audio PLL clocks for I2S and PDM
+
+---
+ drivers/clk/Kconfig           |   7 ++
+ drivers/clk/Makefile          |   1 +
+ drivers/clk/clk-bl808-audio.c | 188 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 196 insertions(+)
+ create mode 100644 drivers/clk/clk-bl808-audio.c
+
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index d0d331b..e8ef7bb 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -179,6 +179,13 @@ config COMMON_CLK_BL808_I2C
+ 	  This driver supports the clocks of the I2C and SPI controllers in
+ 	  the MM domain of the Bouffalo Lab BL808 SoC: I2C2, I2C3 and SPI1.
+ 
++config COMMON_CLK_BL808_AUDIO
++	tristate "Clock driver for the Bouffalo Lab BL808 audio controllers"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	help
++	  This driver sets up the BL808 audio PLL and the clocks of the I2S
++	  and PDM controllers.
++
+ config COMMON_CLK_BM1880
+ 	bool "Clock driver for Bitmain BM1880 SoC"
+ 	depends on ARCH_BITMAIN || COMPILE_TEST
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index 7a9d7e6..d871803 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -49,6 +49,7 @@ obj-$(CONFIG_MACH_ASM9260)		+= clk-asm9260.o
+ obj-$(CONFIG_COMMON_CLK_AXI_CLKGEN)	+= clk-axi-clkgen.o
+ obj-$(CONFIG_ARCH_AXXIA)		+= clk-axm5516.o
+ obj-$(CONFIG_COMMON_CLK_BD718XX)	+= clk-bd718x7.o
++obj-$(CONFIG_COMMON_CLK_BL808_AUDIO)	+= clk-bl808-audio.o
+ obj-$(CONFIG_COMMON_CLK_BL808_I2C)	+= clk-bl808-i2c.o
+ obj-$(CONFIG_COMMON_CLK_BM1880)		+= clk-bm1880.o
+ obj-$(CONFIG_COMMON_CLK_CDCE706)	+= clk-cdce706.o
+diff --git a/drivers/clk/clk-bl808-audio.c b/drivers/clk/clk-bl808-audio.c
+new file mode 100644
+index 0000000..ecb870b
+--- /dev/null
++++ b/drivers/clk/clk-bl808-audio.c
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 audio clocks for I2S and PDM.
++ *
++ * The audio PLL runs from the 40 MHz crystal:
++ *   442.368 MHz / 18 = 24.576 MHz
++ * PLL settings follow Bouffalo's BL808 SDK (bl808_glb.c).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/ioport.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define AUDIO_CLK_RATE		24576000
++
++/* CCI audio PLL, relative to audio_pll_cfg0 */
++#define PLL_CFG0		0x00
++#define PLL_SDM_RSTN		BIT(0)
++#define PLL_FBDV_RSTN		BIT(2)
++#define PLL_PU_SFREG		BIT(9)
++#define PLL_PU			BIT(10)
++
++#define PLL_CFG1		0x04
++#define PLL_POSTDIV		GENMASK(6, 0)
++#define PLL_REFDIV		GENMASK(11, 8)
++#define PLL_REFCLK_SEL		GENMASK(17, 16)
++
++#define PLL_CFG2		0x08
++#define PLL_CFG3		0x0c
++#define PLL_CFG4		0x10
++#define PLL_CFG5		0x14
++#define PLL_CFG6		0x18
++#define PLL_SDMIN		GENMASK(18, 0)
++#define PLL_SDM_BYPASS		BIT(24)
++#define PLL_CFG8		0x20
++
++#define GLB_I2S_CFG0		0x190
++#define I2S_CLK_MASK		(GENMASK(8, 0))
++#define I2S_CLK_EN		BIT(7)
++
++#define GLB_PDM_CFG0		0x1e0
++#define PDM_IO_AUPDM		BIT(0)
++
++#define GLB_AUDIO_CFG0		0x340
++#define AUDIO_PDM_MASK		(GENMASK(5, 0) | BIT(7))
++#define AUDIO_ADC_MASK		(GENMASK(13, 8) | BIT(15))
++#define AUDIO_AUTO_DIV		BIT(31)
++
++#define GLB_CGEN_CFG1		0x584
++#define CGEN_I2S		BIT(27)
++#define CGEN_PDM		BIT(28)
++
++#define GLB_CGEN_CFG3		0x58c
++#define CGEN_TOP_AUPLL_DIV1	BIT(16)
++
++static void bl808_audio_update(void __iomem *reg, u32 mask, u32 val)
++{
++	writel((readl(reg) & ~mask) | (val & mask), reg);
++}
++
++static void bl808_audio_pll_reset(void __iomem *pll, u32 bit)
++{
++	bl808_audio_update(pll + PLL_CFG0, bit, bit);
++	udelay(2);
++	bl808_audio_update(pll + PLL_CFG0, bit, 0);
++	udelay(2);
++	bl808_audio_update(pll + PLL_CFG0, bit, bit);
++}
++
++static void bl808_audio_pll_init(void __iomem *pll)
++{
++	bl808_audio_update(pll + PLL_CFG0, PLL_PU, 0);
++	bl808_audio_update(pll + PLL_CFG0, PLL_PU_SFREG, 0);
++
++	/* Reference: crystal / 4 */
++	bl808_audio_update(pll + PLL_CFG1, PLL_REFDIV | PLL_REFCLK_SEL,
++			   FIELD_PREP(PLL_REFDIV, 4));
++	/* Fractional mode, 1 uA charge pump */
++	bl808_audio_update(pll + PLL_CFG2, GENMASK(8, 4), BIT(8) | BIT(6));
++	/* Loop filter: RZ=5, CZ=2, C3=2, C4 enabled */
++	bl808_audio_update(pll + PLL_CFG3,
++			   GENMASK(18, 16) | GENMASK(15, 12) | BIT(8) | BIT(0),
++			   (5 << 16) | (2 << 14) | (2 << 12) | BIT(0));
++	bl808_audio_update(pll + PLL_CFG4, GENMASK(1, 0), 1);
++	bl808_audio_update(pll + PLL_CFG5, GENMASK(2, 0), 3);
++	bl808_audio_update(pll + PLL_CFG6, PLL_SDMIN | PLL_SDM_BYPASS, 0x161e5);
++
++	bl808_audio_update(pll + PLL_CFG0, PLL_PU_SFREG, PLL_PU_SFREG);
++	udelay(3);
++	bl808_audio_update(pll + PLL_CFG0, PLL_PU, PLL_PU);
++	udelay(3);
++	bl808_audio_pll_reset(pll, PLL_SDM_RSTN);
++	bl808_audio_pll_reset(pll, PLL_FBDV_RSTN);
++
++	bl808_audio_update(pll + PLL_CFG1, PLL_POSTDIV, 18);
++	bl808_audio_update(pll + PLL_CFG8, 0x67, 0x67);
++	udelay(50);
++}
++
++static void __iomem *bl808_audio_map(struct platform_device *pdev,
++				     const char *name)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return IOMEM_ERR_PTR(-EINVAL);
++
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
++	       IOMEM_ERR_PTR(-ENOMEM);
++}
++
++static int bl808_audio_clk_probe(struct platform_device *pdev)
++{
++	static const struct clk_parent_data xtal = { .index = 0 };
++	static const char * const names[] = { "bl808_i2s", "bl808_pdm" };
++	struct device *dev = &pdev->dev;
++	struct clk_hw_onecell_data *data;
++	void __iomem *glb, *pll;
++	unsigned int i;
++
++	data = devm_kzalloc(dev, struct_size(data, hws, ARRAY_SIZE(names)),
++			    GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	glb = bl808_audio_map(pdev, "glb");
++	if (IS_ERR(glb))
++		return dev_err_probe(dev, PTR_ERR(glb), "failed to map GLB\n");
++	pll = bl808_audio_map(pdev, "pll");
++	if (IS_ERR(pll))
++		return dev_err_probe(dev, PTR_ERR(pll), "failed to map PLL\n");
++
++	bl808_audio_pll_init(pll);
++
++	bl808_audio_update(glb + GLB_CGEN_CFG3, CGEN_TOP_AUPLL_DIV1,
++			   CGEN_TOP_AUPLL_DIV1);
++	bl808_audio_update(glb + GLB_CGEN_CFG1, CGEN_I2S | CGEN_PDM,
++			   CGEN_I2S | CGEN_PDM);
++
++	/* I2S reference clock undivided; DI and DO carry data, not MCLK */
++	bl808_audio_update(glb + GLB_I2S_CFG0, I2S_CLK_MASK, I2S_CLK_EN);
++
++	/*
++	 * PDM and audio ADC clocks: 24.576 MHz / 4. Automatic division lets
++	 * the PDM block follow the selected sample rate. These are the
++	 * hardware reset defaults.
++	 */
++	bl808_audio_update(glb + GLB_AUDIO_CFG0,
++			   AUDIO_PDM_MASK | AUDIO_ADC_MASK | AUDIO_AUTO_DIV,
++			   3 | BIT(7) | (3 << 8) | BIT(15) | AUDIO_AUTO_DIV);
++	bl808_audio_update(glb + GLB_PDM_CFG0, PDM_IO_AUPDM, PDM_IO_AUPDM);
++
++	data->num = ARRAY_SIZE(names);
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		data->hws[i] = devm_clk_hw_register_fixed_rate_parent_data(
++			dev, names[i], &xtal, 0, AUDIO_CLK_RATE);
++		if (IS_ERR(data->hws[i]))
++			return dev_err_probe(dev, PTR_ERR(data->hws[i]),
++					     "failed to register %s\n", names[i]);
++	}
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
++}
++
++static const struct of_device_id bl808_audio_clk_of_match[] = {
++	{ .compatible = "bflb,bl808-audio-clk" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_audio_clk_of_match);
++
++static struct platform_driver bl808_audio_clk_driver = {
++	.probe = bl808_audio_clk_probe,
++	.driver = {
++		.name = "bl808-audio-clk",
++		.of_match_table = bl808_audio_clk_of_match,
++	},
++};
++module_platform_driver(bl808_audio_clk_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 audio clock driver");
++MODULE_LICENSE("GPL");

@@ -13,6 +13,8 @@
  *   EADDRINUSE another pin already uses that signal; set it to INPUT first
  *
  * GPIO14/15 (header pins 1/2, flashing UART) can be selected after boot.
+ * PIN_DAC is only available on GPIO11 (header pin 29). Selecting any other
+ * mode for GPIO11 turns the DAC output off.
  *
  * pinMode/digitalWrite/digitalRead are not safe to call from several threads
  * or processes at once. Interrupt callbacks run in a library thread.
