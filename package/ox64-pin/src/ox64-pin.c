@@ -18,7 +18,7 @@ static const struct { const char *name; int mode; } modes[] = {
 	{ "out0", OUTPUT }, { "out1", OUTPUT }, { "analog", PIN_ANALOG },
 	{ "i2c0", PIN_I2C0 }, { "i2c1", PIN_I2C1 },
 	{ "i2c2", PIN_I2C2 }, { "i2c3", PIN_I2C3 },
-	{ "spi0", PIN_SPI0 }, { "spi1", PIN_SPI1 },
+	{ "spi0", PIN_SPI0 }, { "spi1", PIN_SPI1 }, { "emac", PIN_EMAC },
 	{ "pwm0", PIN_PWM0 }, { "pwm1", PIN_PWM1 },
 	{ "i2s", PIN_I2S }, { "pdm", PIN_PDM }, { "dac", PIN_DAC },
 	{ "jtag", PIN_JTAG_M0 }, { "jtag-m0", PIN_JTAG_M0 },

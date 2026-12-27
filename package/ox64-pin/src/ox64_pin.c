@@ -34,6 +34,7 @@
 #define FUNC_I2C0    5
 #define FUNC_I2C1    6
 #define FUNC_UART    7
+#define FUNC_EMAC    8
 #define FUNC_ANALOG  10
 #define FUNC_GPIO    11
 #define FUNC_PWM0    16
@@ -229,6 +230,7 @@ static int mode_function(int mode, unsigned *func, int *sig)
 	case PIN_SPI0: *func = FUNC_SPI0; return 0;
 	case PIN_I2S: *func = FUNC_I2S; return 0;
 	case PIN_PDM: *func = FUNC_PDM; return 0;
+	case PIN_EMAC: *func = FUNC_EMAC; return 0;
 	case PIN_ANALOG: *func = FUNC_ANALOG; return 0;
 	case PIN_PWM0: *func = FUNC_PWM0; return 0;
 	case PIN_PWM1: *func = FUNC_PWM1; return 0;
@@ -253,7 +255,7 @@ static int mode_function(int mode, unsigned *func, int *sig)
 		/* GPDAC output is not a plain pin mux; left to issue K. */
 		errno = ENODEV;
 		return -1;
-	case PIN_SDH: case PIN_FLASH: case PIN_EMAC:
+	case PIN_SDH: case PIN_FLASH:
 	case PIN_CAM: case PIN_MM_UART:
 		errno = ENODEV;
 		return -1;
@@ -335,6 +337,9 @@ static int peripheral_drives(unsigned func, int gpio, int sig)
 {
 	if (func == FUNC_ANALOG)
 		return 0;
+	if (func == FUNC_EMAC)
+		/* RMII outputs: TXD0, TXD1, TX_EN, MDC. REF_CLK comes from the PHY. */
+		return gpio == 25 || gpio == 26 || gpio == 30 || gpio == 32;
 	if (func == FUNC_UART)
 		return sig % 4 == 0 || sig % 4 == 2;	/* RTS, TX */
 	if (func == FUNC_SPI0 || func == FUNC_SPI1)
@@ -422,8 +427,9 @@ int pinMode(int gpio, int mode)
 		flags = CFG_IE | CFG_SMT | (gpio % 4 == 2 ? CFG_PU : 0);
 	else if (func == FUNC_UART)
 		flags = CFG_IE | CFG_SMT | ((sig & 1) ? CFG_PU : 0); /* CTS, RX */
-	else if (func == FUNC_I2S || func == FUNC_PDM || is_jtag(func))
-		flags = CFG_IE | CFG_SMT;
+	else if (func == FUNC_I2S || func == FUNC_PDM || is_jtag(func) ||
+		 func == FUNC_EMAC)
+		flags = CFG_IE;	/* as the emac-pins group in bl808.dtsi */
 
 	if (sig >= 0) {
 		uint32_t val = glb[uart_reg(gpio)];

@@ -10,8 +10,12 @@ SPI1 keeps its GPIO chip select on GPIO28 (header pin 22): the SPI1
 driver cannot use the controller's own chip select, which the hardware
 releases whenever the FIFO runs empty.
 
-Enable I2C3. The console claim on GPIO16/17, the reserved pins, USB-C
-serial and Ethernet are unchanged.
+Enable I2C3. The console claim on GPIO16/17, the reserved pins and
+USB-C serial are unchanged.
+
+Also drop the default pinctrl of enet0 in bl808.dtsi, so the Ethernet
+controller probes without claiming GPIO24-GPIO33. ox64-pin routes those
+pins to Ethernet (function 8) at runtime; the boot default stays SPI1.
 
 ---
 diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts
@@ -129,3 +133,14 @@ diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-pine64-ox64.dts b/arch/riscv/
  	status = "okay";
  };
  
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -223,8 +223,6 @@
+ 			reg = <0x20070000 0x1000>;
+ 			interrupts-extended = <&m0ic 24>;
+ 			clocks = <&enet>;
+-			pinctrl-names = "default";
+-			pinctrl-0 = <&emac_pins>;
+ 			status = "disabled";
+ 		};
