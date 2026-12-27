@@ -1,0 +1,8 @@
+#!/bin/sh
+# Apply /etc/ox64-pins.conf
+case "$1" in
+start|restart|reload)
+	echo "Setting pin functions"
+	/usr/bin/ox64-pin load /etc/ox64-pins.conf
+	;;
+esac
