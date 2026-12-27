@@ -3,12 +3,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,6 +23,14 @@ int sim_values[46];
 static int chip_fd = -1, mem_fd = -1;
 static int line_of[MAX_FD];
 static int writer_of[46];
+/* Kernel poll() keeps a reference to the open file. If userspace closes the
+ * line fd while another thread is in poll(), the GPIO line stays requested
+ * until that poll() returns. */
+static pthread_mutex_t poll_lock = PTHREAD_MUTEX_INITIALIZER;
+static int poll_refs[46];
+static int closed_while_polled[46];
+static int sim_i2c_fd = -1;
+static int sim_i2c_peer = -1;
 static FILE *pwm_file;
 static int pwm_action;
 
@@ -42,6 +53,19 @@ __attribute__((constructor)) static void init_mock(void)
 
 int __wrap_open(const char *path, int flags, ...)
 {
+	if (!strncmp(path, "/dev/i2c-", 9)) {
+		int sv[2];
+
+		if (sim_i2c_peer >= 0) {
+			__real_close(sim_i2c_peer);
+			sim_i2c_peer = -1;
+		}
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) < 0)
+			return -1;
+		sim_i2c_fd = sv[0];
+		sim_i2c_peer = sv[1];
+		return sim_i2c_fd;
+	}
 	mode_t mode = 0;
 
 	if (flags & O_CREAT) {
@@ -88,6 +112,8 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
 	arg = va_arg(ap, void *);
 	va_end(ap);
 
+	if (fd >= 0 && fd == sim_i2c_fd)
+		return 0;
 	if (fd >= 0 && fd == chip_fd) {
 		if (req == GPIO_GET_CHIPINFO_IOCTL) {
 			((struct gpiochip_info *)arg)->lines = 46;
@@ -134,15 +160,63 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
 	return __real_ioctl(fd, req, arg);
 }
 
+static void release_sim_line(int g)
+{
+	if (writer_of[g] >= 0) {
+		__real_close(writer_of[g]);
+		writer_of[g] = -1;
+	}
+	closed_while_polled[g] = 0;
+}
+
+int __real_poll(struct pollfd *, nfds_t, int);
+
+int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+	int watched[MAX_FD];
+	int nwatch = 0;
+	nfds_t i;
+	int r;
+
+	pthread_mutex_lock(&poll_lock);
+	for (i = 0; i < nfds; i++) {
+		int fd = fds[i].fd;
+		if (fd >= 0 && fd < MAX_FD && line_of[fd] >= 0) {
+			int g = line_of[fd];
+			poll_refs[g]++;
+			watched[nwatch++] = g;
+		}
+	}
+	pthread_mutex_unlock(&poll_lock);
+
+	r = __real_poll(fds, nfds, timeout);
+
+	pthread_mutex_lock(&poll_lock);
+	for (i = 0; i < (nfds_t)nwatch; i++) {
+		int g = watched[i];
+		poll_refs[g]--;
+		if (poll_refs[g] == 0 && closed_while_polled[g])
+			release_sim_line(g);
+	}
+	pthread_mutex_unlock(&poll_lock);
+	return r;
+}
+
 int __wrap_close(int fd)
 {
 	if (fd >= 0 && fd < MAX_FD && line_of[fd] >= 0) {
 		int g = line_of[fd];
 
-		__real_close(writer_of[g]);
-		writer_of[g] = -1;
 		line_of[fd] = -1;
+		pthread_mutex_lock(&poll_lock);
+		if (poll_refs[g] > 0)
+			closed_while_polled[g] = 1;
+		else
+			release_sim_line(g);
+		pthread_mutex_unlock(&poll_lock);
 	}
+	if (fd == sim_i2c_fd)
+		sim_i2c_fd = -1;
 	if (fd == chip_fd)
 		chip_fd = -1;
 	if (fd == mem_fd)
@@ -222,4 +296,16 @@ int __wrap_fclose(FILE *f)
 		}
 	}
 	return ret;
+}
+
+int sim_i2c_read(unsigned char *buf, int max)
+{
+	ssize_t n;
+
+	if (sim_i2c_peer < 0)
+		return -1;
+	n = recv(sim_i2c_peer, buf, (size_t)max, MSG_DONTWAIT);
+	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+		return 0;
+	return (int)n;
 }

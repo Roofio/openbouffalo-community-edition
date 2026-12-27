@@ -182,6 +182,44 @@ int main(void)
 
 Existing functions such as pinMode(), digitalWrite(), digitalRead(),
 attachInterrupt(), and ox64WaitForEdge() are unchanged.
+
+### SSD1306 OLED in C
+
+Include <ox64_ssd1306.h>. The functions are part of libox64pin, so
+pkg-config --cflags --libs ox64-pin links them.
+
+~~~c
+#include <ox64_pin.h>
+#include <ox64_ssd1306.h>
+
+int main(void)
+{
+    ox64_ssd1306_t oled;
+
+    pinMode(ox64HeaderPinToGpio(27), PIN_I2C2); /* header pin 27, SCL */
+    pinMode(ox64HeaderPinToGpio(26), PIN_I2C2); /* header pin 26, SDA */
+    ox64Ssd1306Init(&oled, 2, 0x3c, 128, 64);
+    ox64Ssd1306Clear(&oled);
+    ox64Ssd1306Text(&oled, "Hello Ox64!", 0, 0, 1, 1);
+    ox64Ssd1306Show(&oled);
+    ox64Ssd1306Close(&oled);
+    ox64PinEnd();
+    return 0;
+}
+~~~
+
+| Function | Description |
+|---|---|
+| ox64Ssd1306Init(&oled, bus, addr, width, height) | Open /dev/i2c-<bus>. Width 64, 96 or 128; height 16, 32, 48 or 64 |
+| ox64Ssd1306SetColumnOffset(&oled, offset) | Optional column offset, default 0 |
+| ox64Ssd1306Fill(&oled, value) | Fill the buffer with 0 or 1 |
+| ox64Ssd1306Clear(&oled) | Fill with 0 and show it |
+| ox64Ssd1306Pixel(&oled, x, y, value) | Set one pixel |
+| ox64Ssd1306Text(&oled, text, x, y, scale, color) | Draw 5x7 text; scale 1..16 |
+| ox64Ssd1306Show(&oled) | Send the buffer in writes of at most 128 data bytes |
+| ox64Ssd1306Power(&oled, on) | Turn the display on or off |
+| ox64Ssd1306Close(&oled) | Close the I2C device |
+
 See the [C API reference](pins-and-peripherals.md#libox64pin-c-api).
 
 Build on the build machine:
@@ -214,7 +252,7 @@ are in the Buildroot staging directory.
 | ADC read | adc_read.py | adc_read.c | Analog input on pin 34 (GPIO18) |
 | DAC ramp | dac_ramp.py | dac_ramp.c | DAC output on pin 29 (GPIO11) |
 | I2C scanner | i2c_scanner.py | i2c_scanner.c | Pin 27 (GPIO6, SCL), pin 26 (GPIO7, SDA) |
-| OLED text | oled_hello.py | — | SSD1306 on pins 27, 26, 36 and 28 |
+| OLED text | oled_hello.py | oled_hello.c | SSD1306 on pins 27, 26, 36 and 28 |
 | SPI loopback | spi_loopback.py | spi_loopback.c | Wire between pin 21 (GPIO29) and pin 25 (GPIO30) |
 | UART loopback | uart_loopback.py | uart_loopback.c | Wire between pin 4 (GPIO12) and pin 5 (GPIO13) |
 

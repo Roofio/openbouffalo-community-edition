@@ -75,6 +75,14 @@ static pthread_mutex_t irq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t irq_thread;
 static int irq_thread_running;
 static int irq_wake[2] = { -1, -1 };
+static pthread_cond_t irq_done = PTHREAD_COND_INITIALIZER;
+/* Set while the watcher thread may still be inside poll() or read() on a
+ * line fd it copied earlier. */
+static int irq_watching;
+static unsigned irq_cycle;
+static unsigned irq_completed;
+static unsigned irq_close_gen;
+static unsigned irq_snap_close_gen;
 
 #ifndef CONSOLE_PINS_DT
 #define CONSOLE_PINS_DT "/proc/device-tree/soc/pinctrl@0x200008C4/console-pins/pins"
@@ -685,24 +693,30 @@ static void *irq_watcher(void *unused)
 			pfd[n].events = POLLIN;
 			map[n++] = i;
 		}
+		irq_watching = 1;
+		irq_cycle++;
+		irq_snap_close_gen = irq_close_gen;
 		pthread_mutex_unlock(&irq_lock);
 
 		pfd[n].fd = irq_wake[0];
 		pfd[n].events = POLLIN;
 
 		r = poll(pfd, n + 1, -1);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
+		if (r < 0 && errno == EINTR) {
+			pthread_mutex_lock(&irq_lock);
+			irq_watching = 0;
+			irq_completed = irq_cycle;
+			pthread_cond_broadcast(&irq_done);
+			pthread_mutex_unlock(&irq_lock);
+			continue;
 		}
-		if (pfd[n].revents & POLLIN) {
+		if (r >= 0 && (pfd[n].revents & POLLIN)) {
 			char buf[16];
 
 			while (read(irq_wake[0], buf, sizeof(buf)) > 0)
 				;
 		}
-		for (i = 0; i < n; i++) {
+		for (i = 0; r >= 0 && i < n; i++) {
 			struct gpio_v2_line_event ev;
 			void (*cb)(int, int, void *);
 			void *arg;
@@ -720,8 +734,52 @@ static void *irq_watcher(void *unused)
 			if (cb)
 				cb(map[i], edge, arg);
 		}
+
+		pthread_mutex_lock(&irq_lock);
+		irq_watching = 0;
+		irq_completed = irq_cycle;
+		pthread_cond_broadcast(&irq_done);
+		pthread_mutex_unlock(&irq_lock);
+		if (r < 0)
+			break;
 	}
 	return NULL;
+}
+
+/*
+ * close() releases our fd number, but if the watcher thread is blocked in
+ * poll() on that fd, the kernel keeps the GPIO line requested until poll()
+ * returns. pinMode() right after detachInterrupt() would then fail with
+ * EBUSY. Wake the watcher and wait until it has finished using the fd.
+ *
+ * A callback runs on the watcher thread after poll() has returned, so a
+ * handler that detaches its own interrupt must not wait, and close()
+ * releases the line immediately.
+ *
+ * Caller holds irq_lock.
+ */
+static void irq_close_locked(int gpio)
+{
+	if (irq[gpio].fd < 0)
+		return;
+	close(irq[gpio].fd);
+	irq[gpio].fd = -1;
+	irq[gpio].callback = NULL;
+	irq_close_gen++;
+	irq_wake_thread();
+	/*
+	 * Wait only for a watcher cycle that copied the fd before this close.
+	 * A later cycle cannot hold it, and waiting for that later cycle can
+	 * hang because the wake-up was already consumed.
+	 */
+	if (irq_thread_running && irq_watching &&
+	    irq_snap_close_gen < irq_close_gen &&
+	    !pthread_equal(pthread_self(), irq_thread)) {
+		unsigned target = irq_cycle;
+
+		while (irq_completed < target)
+			pthread_cond_wait(&irq_done, &irq_lock);
+	}
 }
 
 static int check_irq_args(int gpio, int mode)
@@ -751,10 +809,7 @@ int attachInterrupt(int gpio, void (*callback)(int gpio, int edge, void *arg),
 		return -1;
 
 	pthread_mutex_lock(&irq_lock);
-	if (irq[gpio].fd >= 0) {
-		close(irq[gpio].fd);
-		irq[gpio].fd = -1;
-	}
+	irq_close_locked(gpio);
 	release_line(gpio);
 	fd = request_line(gpio, edge_flags(mode));
 	if (fd < 0) {
@@ -783,9 +838,7 @@ int attachInterrupt(int gpio, void (*callback)(int gpio, int edge, void *arg),
 	goto out;
 
 fail:
-	close(irq[gpio].fd);
-	irq[gpio].fd = -1;
-	irq[gpio].callback = NULL;
+	irq_close_locked(gpio);
 out:
 	pthread_mutex_unlock(&irq_lock);
 	return ret;
@@ -798,12 +851,7 @@ int detachInterrupt(int gpio)
 		return -1;
 	}
 	pthread_mutex_lock(&irq_lock);
-	if (irq[gpio].fd >= 0) {
-		close(irq[gpio].fd);
-		irq[gpio].fd = -1;
-		irq[gpio].callback = NULL;
-		irq_wake_thread();
-	}
+	irq_close_locked(gpio);
 	pthread_mutex_unlock(&irq_lock);
 	return 0;
 }

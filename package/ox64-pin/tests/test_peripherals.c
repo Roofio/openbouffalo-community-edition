@@ -220,7 +220,20 @@ int main(void)
 	CHECK(irq_count == 1);
 	CHECK(ox64ReadInput(13) == 1);
 	CHECK(detachInterrupt(13) == 0);
+	/* The line must be reusable as soon as detachInterrupt() returns. */
 	CHECK(pinMode(13, INPUT) == 0);
+	for (i = 0; i < 20; i++) {
+		CHECK(attachInterrupt(13, on_edge, CHANGE, NULL) == 0);
+		CHECK(sim_edge(13, i & 1) == 0);
+		usleep(2000);
+		CHECK(detachInterrupt(13) == 0);
+		CHECK(pinMode(13, OUTPUT) == 0);
+		CHECK(pinMode(13, INPUT) == 0);
+		CHECK(attachInterrupt(13, on_edge, RISING, NULL) == 0);
+		CHECK(attachInterrupt(13, on_edge, CHANGE, NULL) == 0);
+		CHECK(detachInterrupt(13) == 0);
+		CHECK(pinMode(13, INPUT) == 0);
+	}
 	CHECK(ox64WaitForEdge(13, RISING, 0) == 0);
 
 	/* Missing controllers. */

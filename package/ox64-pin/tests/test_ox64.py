@@ -125,6 +125,37 @@ class PinTests(HardwareTest):
         self.assertIsNone(p._irq)
         p.deinit()
 
+    def test_interrupt_detach_releases_immediately(self):
+        seen = threading.Event()
+
+        def handler(pin):
+            seen.set()
+
+        for _ in range(10):
+            seen.clear()
+            p = Pin(5, Pin.IN, Pin.PULL_UP)
+            out = Pin(4, Pin.OUT, value=0)
+            p.irq(handler, Pin.IRQ_BOTH)
+            out.value(1)
+            self.assertEqual(self.lib.sim_edge(13, 1), 0)
+            self.assertTrue(seen.wait(1))
+            p.irq(None)
+            # Immediate reuse must not raise EBUSY.
+            again = Pin(5, Pin.IN)
+            again.deinit()
+            p.close()
+            out.close()
+            master, slave = pty.openpty()
+            try:
+                with UART(2, tx=4, rx=5, baudrate=115200, timeout=0.2,
+                          device=os.ttyname(slave)):
+                    pass
+            finally:
+                os.close(master)
+                os.close(slave)
+            Pin(4, Pin.IN).deinit()
+            Pin(5, Pin.IN).deinit()
+
 
 class AnalogTests(HardwareTest):
     def test_pwm(self):

@@ -19,6 +19,7 @@ endef
 
 define OX64_PIN_INSTALL_STAGING_CMDS
 	$(INSTALL) -D -m 0644 $(@D)/ox64_pin.h $(STAGING_DIR)/usr/include/ox64_pin.h
+	$(INSTALL) -D -m 0644 $(@D)/ox64_ssd1306.h $(STAGING_DIR)/usr/include/ox64_ssd1306.h
 	$(INSTALL) -D -m 0644 $(@D)/libox64pin.a $(STAGING_DIR)/usr/lib/libox64pin.a
 	$(INSTALL) -D -m 0755 $(@D)/libox64pin.so $(STAGING_DIR)/usr/lib/libox64pin.so
 	$(INSTALL) -D -m 0644 $(@D)/ox64-pin.pc $(STAGING_DIR)/usr/lib/pkgconfig/ox64-pin.pc

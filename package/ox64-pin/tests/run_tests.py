@@ -35,7 +35,7 @@ def create_sysfs(root):
 
 
 WRAPS = ["-Wl,--wrap=" + name for name in
-         ("open", "close", "ioctl", "mmap", "munmap", "fopen", "fclose")]
+         ("open", "close", "ioctl", "mmap", "munmap", "fopen", "fclose", "poll")]
 
 
 def build(root):
@@ -45,8 +45,8 @@ def build(root):
              '-DOX64_SYSFS_ROOT="%s"' % root,
              '-DCONSOLE_PINS_DT="%s"' % (root / "console-pins"),
              "-I", str(SRC), "-I", str(HERE)]
-    sources = [str(SRC / "ox64_pin.c"), str(HERE / "mock.c")]
-    for name in ("test_pins", "test_peripherals"):
+    sources = [str(SRC / "ox64_pin.c"), str(SRC / "ox64_ssd1306.c"), str(HERE / "mock.c")]
+    for name in ("test_pins", "test_peripherals", "test_ssd1306"):
         subprocess.run([cc, *flags, "-o", str(root / name),
                         str(HERE / (name + ".c")), *sources,
                         *WRAPS, "-pthread"], check=True)
@@ -61,7 +61,7 @@ def main():
         create_sysfs(root)
         build(root)
         status = 0
-        for name in ("test_pins", "test_peripherals"):
+        for name in ("test_pins", "test_peripherals", "test_ssd1306"):
             print("== " + name, flush=True)
             result = subprocess.run([str(root / name)])
             status |= result.returncode
