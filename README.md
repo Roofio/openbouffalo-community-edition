@@ -13,6 +13,7 @@
 | [Wi-Fi](docs/wifi.md) | Setting up 2.4 GHz Wi-Fi with `wifi.conf` on the SD card, the `ox64-wifi` command, or `blctl` |
 | [I2C and SPI](docs/i2c-and-spi.md) | Using I2C2 (`/dev/i2c-2`) and SPI1 (`/dev/spidev1.0`), with tested examples |
 | [Pins and Peripherals](docs/pins-and-peripherals.md) | Developer guide to the 40-pin header, ox64-pin, libox64pin, and every supported peripheral |
+| [Python and C SDK](docs/python-and-c-sdk.md) | Program GPIO, PWM, ADC, DAC, I2C, SPI, UART, and OLED displays from Python or C |
 | [Known Issues](docs/known-issues.md) | What does not work yet in v1.1.0, and the roadmap |
 
 ---

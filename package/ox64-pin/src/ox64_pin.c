@@ -5,14 +5,21 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifndef OX64_SYSFS_ROOT
+#define OX64_SYSFS_ROOT ""
+#endif
+#define OX64_IIO_DIR OX64_SYSFS_ROOT "/sys/bus/iio/devices"
 
 #define GPIO_COUNT 46
 #define GLB_BASE 0x20000000UL
@@ -434,7 +441,7 @@ static int dac_powerdown(int gpio)
 
 	if (gpio != 11)
 		return 0;
-	dir = opendir("/sys/bus/iio/devices");
+	dir = opendir(OX64_IIO_DIR);
 	if (!dir)
 		return errno == ENOENT ? 0 : -1;
 
@@ -444,7 +451,7 @@ static int dac_powerdown(int gpio)
 
 		if (strncmp(ent->d_name, "iio:device", 10))
 			continue;
-		snprintf(path, sizeof(path), "/sys/bus/iio/devices/%.32s/name",
+		snprintf(path, sizeof(path), OX64_IIO_DIR "/%.32s/name",
 			 ent->d_name);
 		f = fopen(path, "r");
 		if (!f)
@@ -457,7 +464,7 @@ static int dac_powerdown(int gpio)
 			continue;
 
 		snprintf(path, sizeof(path),
-			 "/sys/bus/iio/devices/%.32s/out_voltage0_powerdown",
+			 OX64_IIO_DIR "/%.32s/out_voltage0_powerdown",
 			 ent->d_name);
 		f = fopen(path, "w");
 		if (!f) {
@@ -841,3 +848,5 @@ int ox64WaitForEdge(int gpio, int mode, int timeout_ms)
 	close(fd);
 	return ret;
 }
+
+#include "ox64_analog.inc"
