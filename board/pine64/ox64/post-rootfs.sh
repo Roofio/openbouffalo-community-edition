@@ -33,3 +33,25 @@ done
 exec /sbin/getty -L ttyGS0 115200 vt100
 GETTY
 chmod 755 "$TARGET_DIR/usr/sbin/ox64-usb-getty"
+
+# The T-Head dynamic loader (ld-linux-riscv64xthead-lp64d.so.1) searches
+# /lib64xthead/lp64d and /usr/lib64xthead/lp64d, but Buildroot installs the
+# shared libraries in /lib and /usr/lib. Point both multilib directories at
+# the real library directories so the loader can find them.
+if [ -e "$TARGET_DIR/lib/ld-linux-riscv64xthead-lp64d.so.1" ]; then
+	for multilib in lib usr/lib; do
+		xthead_dir="$TARGET_DIR/$multilib"64xthead/lp64d
+		lib_dir="$TARGET_DIR/$multilib"
+		mkdir -p "$lib_dir" "$(dirname "$xthead_dir")"
+		if [ -d "$xthead_dir" ] && [ ! -L "$xthead_dir" ]; then
+			# Keep anything a package installed in the multilib directory.
+			for f in "$xthead_dir"/* "$xthead_dir"/.[!.]* "$xthead_dir"/..?*; do
+				if [ -e "$f" ] || [ -L "$f" ]; then
+					mv -f "$f" "$lib_dir"/
+				fi
+			done
+			rmdir "$xthead_dir"
+		fi
+		ln -snf ../lib "$xthead_dir"
+	done
+fi

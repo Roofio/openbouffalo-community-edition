@@ -15,6 +15,7 @@ endif
 
 define OX64_PIN_BUILD_CMDS
 	$(TARGET_MAKE_ENV) $(MAKE) $(TARGET_CONFIGURE_OPTS) -C $(@D)
+	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -Wall -Wextra $(OX64_PIN_PKGDIR)/examples/c/bench_c906.c -o $(@D)/bench_c906
 endef
 
 define OX64_PIN_INSTALL_STAGING_CMDS
@@ -29,6 +30,7 @@ endef
 define OX64_PIN_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/ox64-pin $(TARGET_DIR)/usr/bin/ox64-pin
 	$(INSTALL) -D -m 0755 $(@D)/libox64pin.so $(TARGET_DIR)/usr/lib/libox64pin.so
+	$(INSTALL) -D -m 0755 $(@D)/bench_c906 $(TARGET_DIR)/usr/bin/bench_c906
 	$(INSTALL) -D -m 0644 $(@D)/ox64-pins.conf $(TARGET_DIR)/etc/ox64-pins.conf
 	$(INSTALL) -D -m 0755 $(@D)/S02ox64-pins $(TARGET_DIR)/etc/init.d/S02ox64-pins
 	$(INSTALL) -d -m 0755 $(TARGET_DIR)/usr/share/ox64/examples/c

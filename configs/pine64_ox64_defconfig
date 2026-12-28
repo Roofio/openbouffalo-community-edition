@@ -2,6 +2,8 @@ BR2_riscv=y
 BR2_riscv_g=y
 BR2_RISCV_ISA_RVC=y
 BR2_RISCV_ABI_LP64D=y
+# T-Head C906 tuned code generation (XuanTie bit/MAC/conditional-move instructions).
+BR2_TARGET_OPTIMIZATION="-march=rv64gcxthead -mabi=lp64d -mtune=c906"
 BR2_TOOLCHAIN_EXTERNAL=y
 BR2_TOOLCHAIN_EXTERNAL_CUSTOM=y
 BR2_TOOLCHAIN_EXTERNAL_DOWNLOAD=y
