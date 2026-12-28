@@ -33,7 +33,41 @@ define BOUFFALO_XUANTIE_LIB64_SYMLINKS
 		if [ ! -e $${d}/usr/lib64 ]; then ln -snf lib $${d}/usr/lib64; fi; \
 	done
 endef
+
+# With BR2_TARGET_OPTIMIZATION=-march=rv64gcxthead the toolchain selects its
+# T-Head multilib (lib64xthead/lp64d). Before copying the sysroot, Buildroot
+# creates {usr/,}lib64xthead/lp64d -> ../lib, which fails unless the
+# lib64xthead directories exist. Because lp64d then points at lib, the
+# T-Head-optimized libraries are copied straight into {usr/,}lib.
+define BOUFFALO_XUANTIE_LIB64XTHEAD_DIRS
+	for d in $(STAGING_DIR) $(TARGET_DIR); do \
+		mkdir -p $${d}/lib64xthead $${d}/usr/lib64xthead; \
+	done
+endef
+TOOLCHAIN_EXTERNAL_CUSTOM_PRE_INSTALL_STAGING_HOOKS += BOUFFALO_XUANTIE_LIB64XTHEAD_DIRS
 TOOLCHAIN_EXTERNAL_CUSTOM_PRE_INSTALL_STAGING_HOOKS += BOUFFALO_XUANTIE_LIB64_SYMLINKS
+
+
+# Buildroot's toolchain wrapper adds BR2_TARGET_OPTIMIZATION before its own
+# default -march=rv64imafdc. The later -march wins, so
+# -march=rv64gcxthead never reaches cc1 and target packages are built as
+# plain rv64gc. Wrap the real Xuantie gcc/g++ so that, when the wrapper
+# appended that default -march, -march=rv64gcxthead is added again at the
+# end. Kernel, U-Boot and OpenSBI keep the -march they pass themselves.
+define BOUFFALO_XUANTIE_CC_WRAPPER
+	for cc in gcc gcc-10.2.0 g++ cpp gfortran; do \
+		f=$(HOST_DIR)/opt/ext-toolchain/bin/riscv64-unknown-linux-gnu-$$cc; \
+		if [ -f $$f.real ]; then \
+			if file -b $$f | grep -q ELF; then mv -f $$f $$f.real; fi; \
+		elif [ -f $$f ]; then \
+			mv $$f $$f.real; \
+		fi; \
+		if [ -f $$f.real ]; then \
+			$(INSTALL) -m 0755 $(BR2_EXTERNAL_BOUFFALO_BR_PATH)/board/pine64/ox64/xuantie-cc-wrapper.sh $$f; \
+		fi; \
+	done
+endef
+TOOLCHAIN_EXTERNAL_CUSTOM_POST_INSTALL_STAGING_HOOKS += BOUFFALO_XUANTIE_CC_WRAPPER
 
 ################################################################################
 # Boot polish: no boot-time sntp step
